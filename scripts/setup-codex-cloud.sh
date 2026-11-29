@@ -52,22 +52,27 @@ GRADLE_OPTS="${GRADLE_OPTS-} ${proxy_opts[*]} -Duser.home=$CACHE_ROOT/home"
 export JAVA_OPTS GRADLE_OPTS
 export PATH="$JDK_ROOT/bin:$SDK_ROOT/cmdline-tools/latest/bin:$SDK_ROOT/platform-tools:$PATH"
 
-if [[ ! -x "$JDK_ROOT/bin/java" ]] || ! "$JDK_ROOT/bin/java" -version 2>&1 | grep -q '17\.0\.'; then
-  archive="$CACHE_ROOT/downloads/temurin-$JDK_RELEASE.tar.gz"
+jdk_archive="$CACHE_ROOT/downloads/temurin-$JDK_RELEASE.tar.gz"
+if [[ ! -s "$jdk_archive" ]] || ! printf '%s  %s\n' "$JDK_SHA256" "$jdk_archive" | sha256sum -c - >/dev/null 2>&1; then
+  rm -f "$jdk_archive"
+  curl --fail --location --proto '=https' --tlsv1.2 "$JDK_URL" -o "$jdk_archive" || fail 'Temurin JDK 17 download failed'
+fi
+printf '%s  %s\n' "$JDK_SHA256" "$jdk_archive" | sha256sum -c - || fail 'Temurin JDK 17 SHA-256 mismatch'
+jdk_matches=0
+if [[ -x "$JDK_ROOT/bin/java" ]] && "$JDK_ROOT/bin/java" -version 2>&1 | grep -q '17\.0\.' && [[ "$(cat "$JDK_ROOT/.marketlab-source.sha256" 2>/dev/null || true)" == "$JDK_SHA256" ]]; then
+  jdk_matches=1
+fi
+if ((jdk_matches == 0)); then
   unpack="$CACHE_ROOT/tmp/temurin-unpack"
   mkdir -p "$unpack"
-  if [[ ! -s "$archive" ]] || ! printf '%s  %s\n' "$JDK_SHA256" "$archive" | sha256sum -c - >/dev/null 2>&1; then
-    rm -f "$archive"
-    curl --fail --location --proto '=https' --tlsv1.2 "$JDK_URL" -o "$archive" || fail 'Temurin JDK 17 download failed'
-  fi
-  printf '%s  %s\n' "$JDK_SHA256" "$archive" | sha256sum -c - || fail 'Temurin JDK 17 SHA-256 mismatch'
   rm -rf "$unpack"/*
-  tar -xzf "$archive" -C "$unpack" || fail 'Temurin JDK archive extraction failed'
+  tar -xzf "$jdk_archive" -C "$unpack" || fail 'Temurin JDK archive extraction failed'
   candidate="$(find "$unpack" -mindepth 3 -maxdepth 3 -type f -path '*/bin/java' -print -quit | sed 's#/bin/java$##')"
   [[ -x "$candidate/bin/java" ]] || fail 'Temurin JDK archive has no expected bin/java'
   rm -rf "$JDK_ROOT"
   mkdir -p "$(dirname "$JDK_ROOT")"
   mv "$candidate" "$JDK_ROOT"
+  printf '%s\n' "$JDK_SHA256" >"$JDK_ROOT/.marketlab-source.sha256"
 fi
 export JAVA_HOME="$JDK_ROOT"
 export PATH="$JAVA_HOME/bin:$PATH"
@@ -82,14 +87,31 @@ if [[ -n "${CODEX_PROXY_CERT:-}" ]]; then
   fi
 fi
 
-if [[ ! -x "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" ]] || ! grep -q '^Pkg.Revision=12\.0$' "$SDK_ROOT/cmdline-tools/latest/source.properties" 2>/dev/null; then
-  archive="$CACHE_ROOT/downloads/commandlinetools-linux-$CMDLINE_REVISION.zip"
-  unpack="$CACHE_ROOT/tmp/cmdline-tools-unpack"
-  if [[ ! -s "$archive" ]] || ! printf '%s  %s\n' "$CMDLINE_SHA1" "$archive" | sha1sum -c - >/dev/null 2>&1; then
-    rm -f "$archive"
-    curl --fail --location --proto '=https' --tlsv1.2 "https://dl.google.com/android/repository/commandlinetools-linux-${CMDLINE_REVISION}_latest.zip" -o "$archive" || fail 'Google Android command-line tools download failed'
-  fi
-  printf '%s  %s\n' "$CMDLINE_SHA1" "$archive" | sha1sum -c - || fail 'Google Android command-line tools checksum mismatch'
+archive="$CACHE_ROOT/downloads/commandlinetools-linux-$CMDLINE_REVISION.zip"
+unpack="$CACHE_ROOT/tmp/cmdline-tools-unpack"
+if [[ ! -s "$archive" ]] || ! printf '%s  %s\n' "$CMDLINE_SHA1" "$archive" | sha1sum -c - >/dev/null 2>&1; then
+  rm -f "$archive"
+  curl --fail --location --proto '=https' --tlsv1.2 "https://dl.google.com/android/repository/commandlinetools-linux-${CMDLINE_REVISION}_latest.zip" -o "$archive" || fail 'Google Android command-line tools download failed'
+fi
+printf '%s  %s\n' "$CMDLINE_SHA1" "$archive" | sha1sum -c - || fail 'Google Android command-line tools checksum mismatch'
+cmdline_matches=0
+if [[ -x "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" ]] && grep -q '^Pkg.Revision=12\.0$' "$SDK_ROOT/cmdline-tools/latest/source.properties" 2>/dev/null; then
+  if python3 - "$archive" "$SDK_ROOT/cmdline-tools/latest" <<'PY'
+import hashlib, pathlib, sys, zipfile
+archive, installed=sys.argv[1:]
+root=pathlib.Path(installed)
+with zipfile.ZipFile(archive) as z:
+    members=[n for n in z.namelist() if n.startswith('cmdline-tools/') and not n.endswith('/')]
+    if not members: raise SystemExit(1)
+    for name in members:
+        target=root / name.removeprefix('cmdline-tools/')
+        try: local=target.read_bytes()
+        except OSError: raise SystemExit(1)
+        if hashlib.sha256(z.read(name)).digest()!=hashlib.sha256(local).digest(): raise SystemExit(1)
+PY
+  then cmdline_matches=1; fi
+fi
+if ((cmdline_matches == 0)); then
   rm -rf "$unpack" "$SDK_ROOT/cmdline-tools/latest"
   mkdir -p "$unpack" "$SDK_ROOT/cmdline-tools/latest"
   unzip -q "$archive" -d "$unpack" || fail 'Android command-line tools archive extraction failed'

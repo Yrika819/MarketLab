@@ -18,7 +18,7 @@
 | Android Gradle Plugin | 8.13.2 | Existing project configuration retained |
 | Kotlin | 2.2.21 | Existing project configuration retained |
 
-Selected paths: SDK `/workspace/Android/Sdk`; Gradle cache `/workspace/.cache/marketlab/gradle`; Android user/cache `/workspace/.cache/marketlab/android-user`; temp `/workspace/.cache/marketlab/tmp`; isolated Java user home `/workspace/.cache/marketlab/home`. Current sizes: Gradle 1.2 GiB, SDK 609 MiB, JDK 319 MiB. Existing SDK Build Tools 35.0.0 were reused and left intact.
+Selected paths: SDK `/workspace/Android/Sdk`; Gradle cache `/workspace/.cache/marketlab/gradle`; Android user/cache `/workspace/.cache/marketlab/android-user`; temp `/workspace/.cache/marketlab/tmp`; isolated Java user home `/workspace/.cache/marketlab/home`. Current sizes: Gradle cache 1.2 GiB, SDK 609 MiB, installed JDK 319 MiB. The verified JDK and Command-line Tools archives occupy about 334 MiB under the downloads cache. Existing SDK Build Tools 35.0.0 were reused and left intact.
 
 ## Command results in Codex Cloud
 
@@ -47,7 +47,7 @@ APK: `app/build/outputs/apk/debug/app-debug.apk`, 11,134,173 bytes, SHA-256 `a81
 - Java did not automatically use shell proxy variables. The setup script parses only proxy host/port and applies them to Java/Gradle. For JDK 17, the Cloud-provided proxy CA is trusted in the JDK-local truststore; TLS verification stays enabled.
 - `/workspace` and `/tmp` mount `rw,nosuid,nodev,relatime` without `noexec`. Default `/home/agent/.gradle` and `/home/agent/.android` are not writable under this task's managed write roots; Gradle and SDK cache paths were moved to `/workspace`.
 - No `/dev/kvm`; emulator tests remain on GitHub Actions.
-- The existing environment configuration draft was readable and has no path variables. Its install script previously ran setup plus verify; its start instructions repeated full installation. It binds the repository to `main`. The E1 configuration update is saved as a draft only; Publish and fresh-task validation are still Owner actions.
+- The existing environment configuration draft was readable and had no path variables. Its install script previously ran setup plus verify; its start instructions repeated full installation. The E1 draft now pins the repository to this pushed work revision, uses the setup script only in the environment setup phase, and has path suggestions plus task-start instructions. It is saved but unpublished; Owner review/Publish and fresh-task validation remain pending.
 - The current task verified workspace paths but cannot prove a newly provisioned task receives the same cache snapshot. Fresh-task reuse is therefore **NOT VERIFIED**.
 
 ## Safety
