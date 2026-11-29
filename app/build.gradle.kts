@@ -34,4 +34,5 @@ dependencies {
     androidTestImplementation(libs.androidx.test.ext)
     androidTestImplementation(libs.espresso.core)
     androidTestImplementation(libs.compose.ui)
+    androidTestImplementation(libs.uiautomator)
 }
