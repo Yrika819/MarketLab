@@ -1,0 +1,3 @@
+# CI contract
+
+Build, Lint, Unit, and Security run on GitHub-hosted Ubuntu runners for pull requests and pushes to main. Formal runs emulator instrumentation on API 26 and 36 on demand or when requested by a pull request. Workflows use minimal read permissions, immutable action SHAs, timeouts, cancellation of superseded runs, Gradle caching, and short artifact retention. CI does not connect to live markets or publish market data. Security checks policy text, suspicious credential/real-money identifiers, and workflow permissions. These initial static checks are a baseline and should grow into dependency and data-flow checks as application structure evolves.
