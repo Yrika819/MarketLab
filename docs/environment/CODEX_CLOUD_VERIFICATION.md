@@ -112,4 +112,15 @@ The implementation was verified in the established Codex Cloud workspace after s
 | `:app:assembleDebug :app:lintDebug :app:testDebugUnitTest :core:test` | PASS; Android Debug APK built; Lint passed with 0 errors and 1 existing `MissingApplicationIcon` warning; Android unit task `NO-SOURCE` |
 | `--offline clean :app:assembleDebug :app:lintDebug :core:test :app:testDebugUnitTest` | PASS after dependency resolution; 56 actionable tasks, all 56 executed; Android unit task remained `NO-SOURCE` |
 
-Debug APK: `app/build/outputs/apk/debug/app-debug.apk`, 11,166,996 bytes, SHA-256 `4ac038ae09a6411f09b02a4a15302c772af2519c48d28db66ee7852b1e20c0ff`. No GMO endpoint was called during Phase 1A and no real market price was stored, logged or placed in a test fixture. GitHub CI and Android Formal results for the submitted Phase 1A HEAD are appended after those workflows complete.
+Debug APK: `app/build/outputs/apk/debug/app-debug.apk`, 11,166,996 bytes, SHA-256 `4ac038ae09a6411f09b02a4a15302c772af2519c48d28db66ee7852b1e20c0ff`. No GMO endpoint was called during Phase 1A and no real market price was stored, logged or placed in a test fixture. GitHub CI and Android Formal results for this implementation HEAD are recorded below.
+
+## Phase 1A GitHub verification
+
+Implementation HEAD `aa3df7336fc39a908c9efb5ea5725d17bc1a4e04` was verified by Required CI run [46278790141](https://github.com/Yrika819/MarketLab/actions/runs/46278790141): Build, Lint, Unit, and Security all passed (4/4). Android Formal run [46278790149](https://github.com/Yrika819/MarketLab/actions/runs/46278790149) passed on API 26 and API 36. Both jobs passed KVM permission and hardware acceleration preflight, booted and connected the emulator with ADB, confirmed `sys.boot_completed=1`, installed the app, and executed the instrumentation suite.
+
+| API | Instrumentation result | Artifact |
+|---|---|---|
+| 26 | 2 tests, 2 passed, 0 failures, 0 errors, 0 skipped; Gradle exit 0 | [API 26 XML and diagnostics](https://github.com/Yrika819/MarketLab/actions/runs/46278790149/artifacts/15316994848) |
+| 36 | 2 tests, 2 passed, 0 failures, 0 errors, 0 skipped; Gradle exit 0 | [API 36 XML and diagnostics](https://github.com/Yrika819/MarketLab/actions/runs/46278790149/artifacts/15317940288) |
+
+The instrumentation assertions cover the MarketLab app ID, app launch, visible `MarketLab` title, and `仮想取引専用 · 実資金は使用しません` notice. On API 36, the first attempt encountered Maven Central HTTP 429 while resolving `kotlinx-coroutines-core:1.10.2` and ran zero tests. Only that failed job was rerun; the retry resolved dependencies and passed with the XML counts above. API 26 passed on its initial attempt. The retry was a transient repository rate-limit recovery, not a source or environment change.
