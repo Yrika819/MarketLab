@@ -97,3 +97,19 @@ Both emulators connected through ADB, reported `sys.boot_completed=1`, installed
 The KVM permission rule is applied only on the disposable GitHub-hosted runner before emulator startup. No Codex Cloud sandbox/access-control or toolchain setup was changed. With Owner acceptance of `MARKETLAB_E1_COMPLETE`, all completion conditions were met and PR #1 was converted from Draft and merged using a merge commit. Merge commit: `f50774e8a7a81afbb7e3f6a23134ef0fcd515f28`; verified main tree: `245a843fc892e5886eb3dbbb2c1c20a9db729a37`.
 
 Residual Cloud constraint: provisioning logs were not retained, so setup automation on task creation cannot be distinguished conclusively from reuse of pre-populated environment caches. The new task nevertheless began with all required JDK/SDK/cache paths and completed without manual installation or repair. The result supports ordinary fresh-task reproducibility; it does not establish which provisioning mechanism populated each path.
+
+## Phase 0-R1 integration
+
+The Owner accepted the Phase 0 base design and approved Phase 0-R1 completion plus Phase 1A. Updated PR #2 at HEAD `88a927aa1d4ca395bb8e56909ee4b27842ea1627` added the provider-independent market-data contract, GMO usage-rights decision table, unsent inquiry draft, and Phase 1A/1B roadmap split. Required CI run [46275700948](https://github.com/Yrika819/MarketLab/actions/runs/46275700948) passed Build, Lint, Unit and Security (4/4). PR #2 was merged by merge commit: `4661cbc4cf966b6e6c3516dd80ea087056fd29ee`; verified main tree: `5f3dee8207abb5cfcac743cceaeab54edcb49d77`. GMO display, retention, virtual P/L and redistribution rights remain unresolved and are explicitly not assumed.
+
+## Phase 1A Cloud verification
+
+The implementation was verified in the established Codex Cloud workspace after sourcing `scripts/codex-cloud-env.sh` and running `scripts/verify-environment.sh`. Temurin 17.0.21.1, Gradle 8.13, Android API 36 and Build Tools 36.0.0 were active; no toolchain or Cloud environment changes were made. Kotlin Coroutines 1.10.2 was resolved for the `:core` read-only Flow API.
+
+| Cloud task | Result |
+|---|---|
+| `:core:test` | PASS; 23 tests, 23 passed, 0 failures, 0 errors, 0 skipped (1 pre-existing simulation test and 22 market-data tests) |
+| `:app:assembleDebug :app:lintDebug :app:testDebugUnitTest :core:test` | PASS; Android Debug APK built; Lint passed with 0 errors and 1 existing `MissingApplicationIcon` warning; Android unit task `NO-SOURCE` |
+| `--offline clean :app:assembleDebug :app:lintDebug :core:test :app:testDebugUnitTest` | PASS after dependency resolution; 56 actionable tasks, all 56 executed; Android unit task remained `NO-SOURCE` |
+
+Debug APK: `app/build/outputs/apk/debug/app-debug.apk`, 11,166,996 bytes, SHA-256 `4ac038ae09a6411f09b02a4a15302c772af2519c48d28db66ee7852b1e20c0ff`. No GMO endpoint was called during Phase 1A and no real market price was stored, logged or placed in a test fixture. GitHub CI and Android Formal results for the submitted Phase 1A HEAD are appended after those workflows complete.
