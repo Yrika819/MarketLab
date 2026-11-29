@@ -115,5 +115,19 @@ jobs:
           test -s "$policy"
           for id in SAF-001 SAF-002 SAF-003 SAF-004 SAF-005 SAF-006 SAF-007 SAF-008 SAF-009 SAF-010; do grep -q "$id" "$policy" || { echo "Missing $id"; exit 1; }; done
           if rg -n -i 'broker(password|token)|bank(password|token)|real.?money.?order|live.?trade.?api|withdraw(al)?|deposit|payment|wire.?transfer' app core; then echo 'Forbidden integration marker found'; exit 1; else rc=$?; test "$rc" -eq 1 || { echo "rg failed: $rc"; exit "$rc"; }; fi
-          if rg -n 'pull_request_target|permissions:[[:space:]]*write-all|contents:[[:space:]]*write' .github/workflows; then echo 'Excessive workflow permission found'; exit 1; else rc=$?; test "$rc" -eq 1 || { echo "rg failed: $rc"; exit "$rc"; }; fi
-          if rg -n '^\s*-?\s*uses:\s*[^ ]+@(v[0-9]|main|master|latest)(\s|$)' .github/workflows; then echo 'Unpinned external Action found'; exit 1; else rc=$?; test "$rc" -eq 1 || { echo "rg failed: $rc"; exit "$rc"; }; fi
+          python3 - <<'PY'
+          import pathlib, re, sys
+          files=list(pathlib.Path('.github/workflows').glob('*.yml'))+list(pathlib.Path('.github/workflows').glob('*.yaml'))
+          failed=False
+          for path in files:
+              for number,line in enumerate(path.read_text().splitlines(),1):
+                  if re.match(r'^\s*pull_request_target\s*:', line):
+                      print(f'{path}:{number}: unsafe pull_request_target trigger'); failed=True
+                  if re.match(r'^\s*permissions\s*:\s*write-all\s*$', line) or re.match(r'^\s*contents\s*:\s*write\s*$', line):
+                      print(f'{path}:{number}: excessive write permission'); failed=True
+                  match=re.match(r'^\s*-\s*uses:\s*\S+@([^\s#]+)', line)
+                  if match and not re.fullmatch(r'[0-9a-fA-F]{40}', match.group(1)):
+                      print(f'{path}:{number}: action ref is not a full commit SHA'); failed=True
+          if failed: sys.exit(1)
+          print(f'Validated safety structure and pinned actions in {len(files)} workflow files')
+          PY
