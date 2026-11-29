@@ -14,7 +14,7 @@ class CandleAggregatorTest {
     private val origin = Instant.parse("2026-11-30T00:00:00Z")
 
     @Test fun midCandleUsesExactBidAskMidAndCorrectOhlc() {
-        val aggregator = CandleAggregator(pair, Timeframe.M1, PriceBasis.MID)
+        val aggregator = eventReadyAggregator(Timeframe.M1, PriceBasis.MID)
         aggregator.accept(quote(10, "150.000", "150.008"))
         val update = aggregator.accept(quote(40, "150.010", "150.018")).last() as CandleUpdate.Changed
         assertEquals(BigDecimal("150.004"), update.candle.open)
@@ -28,8 +28,8 @@ class CandleAggregatorTest {
     }
 
     @Test fun bidAndAskBasesAreExplicitAndNoVolumeIsCreated() {
-        val bidAggregator = CandleAggregator(pair, Timeframe.M5, PriceBasis.BID)
-        val askAggregator = CandleAggregator(pair, Timeframe.M5, PriceBasis.ASK)
+        val bidAggregator = eventReadyAggregator(Timeframe.M5, PriceBasis.BID)
+        val askAggregator = eventReadyAggregator(Timeframe.M5, PriceBasis.ASK)
         val quote = quote(10, "150.000", "150.008")
         val bid = (bidAggregator.accept(quote).single() as CandleUpdate.Changed).candle
         val ask = (askAggregator.accept(quote).single() as CandleUpdate.Changed).candle
@@ -48,7 +48,7 @@ class CandleAggregatorTest {
             Timeframe.H1 to 3_600L,
         )
         for ((timeframe, seconds) in cases) {
-            val aggregator = CandleAggregator(pair, timeframe)
+            val aggregator = eventReadyAggregator(timeframe)
             aggregator.accept(quote(seconds - 1, "150.000", "150.008"))
             val changes = aggregator.accept(quote(seconds, "150.001", "150.009"))
             val previous = changes.filterIsInstance<CandleUpdate.Changed>().first().candle
@@ -60,7 +60,7 @@ class CandleAggregatorTest {
     }
 
     @Test fun emptyPeriodsAreReportedAfterWatermarkFinalizationWithoutBars() {
-        val aggregator = CandleAggregator(pair, Timeframe.M1)
+        val aggregator = eventReadyAggregator(Timeframe.M1)
         aggregator.accept(quote(10, "150.000", "150.008"))
         val final = aggregator.advanceWatermark(origin.plusSeconds(60))
         assertEquals(CandleFinalization.WATERMARK, (final.single() as CandleUpdate.Changed).candle.finalization)
@@ -79,7 +79,7 @@ class CandleAggregatorTest {
     }
 
     @Test fun lateQuoteCannotMixIntoWatermarkedOrAlreadyClosedSessionWindow() {
-        val aggregator = CandleAggregator(pair, Timeframe.M1)
+        val aggregator = eventReadyAggregator(Timeframe.M1)
         aggregator.accept(quote(10, "150.000", "150.008"))
         aggregator.advanceWatermark(origin.plusSeconds(60))
         assertEquals(CandleRejectReason.WINDOW_FINALIZED,
@@ -128,12 +128,12 @@ class CandleAggregatorTest {
         val candle = nextWindow.filterIsInstance<CandleUpdate.Changed>().single().candle
         assertEquals(newSession, candle.sessionId)
         assertEquals(origin.plusSeconds(60), candle.start)
-        assertEquals(CandleRejectReason.OUT_OF_ORDER,
+        assertEquals(CandleRejectReason.SESSION_NOT_STARTED,
             ((aggregator.accept(MarketDataEvent.ConnectionChanged(ConnectionState.CONNECTED, source, pair, session, 11, origin.plusSeconds(18), 18)).single()) as CandleUpdate.Rejected).reason)
     }
 
     @Test fun orderingGuardAndCandlesAgreeOnScaleDuplicateAndSameTimeAmbiguity() {
-        val aggregator = CandleAggregator(pair, Timeframe.M1)
+        val aggregator = eventReadyAggregator(Timeframe.M1)
         val first = quote(10, "150.000", "150.008")
         aggregator.accept(first)
         assertEquals(CandleRejectReason.DUPLICATE,
@@ -144,8 +144,44 @@ class CandleAggregatorTest {
         assertEquals(CandleRejectReason.OUT_OF_ORDER, ((aggregator.accept(outOfOrder).single()) as CandleUpdate.Rejected).reason)
     }
 
-    private fun eventReadyAggregator(): CandleAggregator {
-        val aggregator = CandleAggregator(pair, Timeframe.M1)
+    @Test fun unrelatedHighOrdinalEventsAndInvalidSessionSwitchDoNotConsumeOrdinalOrMutateBar() {
+        val aggregator = eventReadyAggregator(Timeframe.M1)
+        val first = quote(10, "150.000", "150.008", ordinal = 5)
+        val firstCandle = (aggregator.accept(first).single() as CandleUpdate.Changed).candle
+
+        val wrongPair = first.copy(pair = CurrencyPair.of("EUR", "JPY"), eventOrdinal = 10_000)
+        assertEquals(CandleRejectReason.WRONG_PAIR,
+            (aggregator.accept(MarketDataEvent.QuoteReceived(wrongPair)).single() as CandleUpdate.Rejected).reason)
+        val wrongSource = first.copy(source = QuoteSource.Synthetic("other", 1), eventOrdinal = 10_001)
+        assertEquals(CandleRejectReason.WRONG_SOURCE,
+            (aggregator.accept(MarketDataEvent.QuoteReceived(wrongSource)).single() as CandleUpdate.Rejected).reason)
+        val wrongSessionGap = MarketDataEvent.Gap(source, pair, "other-session", 10_002, origin.plusSeconds(20), 20, GapReason.MISSING_UPDATE)
+        assertEquals(CandleRejectReason.SESSION_NOT_STARTED,
+            (aggregator.accept(wrongSessionGap).single() as CandleUpdate.Rejected).reason)
+        val invalidSwitch = MarketDataEvent.ConnectionChanged(
+            ConnectionState.CONNECTING, source, pair, "unauthorized-session", 10_003, origin.plusSeconds(21), 21,
+        )
+        assertEquals(CandleRejectReason.SESSION_NOT_STARTED,
+            (aggregator.accept(invalidSwitch).single() as CandleUpdate.Rejected).reason)
+
+        val next = quote(11, "150.001", "150.009", ordinal = 6)
+        val accepted = (aggregator.accept(next).single() as CandleUpdate.Changed).candle
+        assertEquals(firstCandle.open, accepted.open)
+        assertEquals(BigDecimal("150.005"), accepted.close)
+        assertEquals(firstCandle.start, accepted.start)
+    }
+
+    @Test fun quoteBeforeConnectionOrInUnstartedSessionIsRejectedWithoutConsumingOrdinal() {
+        val unstarted = CandleAggregator(pair, Timeframe.M1)
+        val quote = quote(10, "150.000", "150.008", ordinal = 50_000)
+        assertEquals(CandleRejectReason.SESSION_NOT_STARTED,
+            (unstarted.accept(MarketDataEvent.QuoteReceived(quote)).single() as CandleUpdate.Rejected).reason)
+        val started = eventReadyAggregator(Timeframe.M1)
+        assertTrue(started.accept(quote(10, "150.000", "150.008", ordinal = 5)).single() is CandleUpdate.Changed)
+    }
+
+    private fun eventReadyAggregator(timeframe: Timeframe = Timeframe.M1, basis: PriceBasis = PriceBasis.MID): CandleAggregator {
+        val aggregator = CandleAggregator(pair, timeframe, basis)
         aggregator.accept(MarketDataEvent.ConnectionChanged(ConnectionState.CONNECTING, source, pair, session, 1, origin, 0))
         aggregator.accept(MarketDataEvent.ConnectionChanged(ConnectionState.CONNECTED_NO_DATA, source, pair, session, 2, origin, 0))
         aggregator.accept(MarketDataEvent.MarketStatusChanged(MarketStatus.OPEN, source, pair, session, 3, origin, 0))

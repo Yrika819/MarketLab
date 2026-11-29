@@ -23,22 +23,17 @@ class CandleAggregator(
 
     /** Convenience for direct quotes; event-driven callers should send session/state events first. */
     fun accept(quote: MarketQuote): List<CandleUpdate> {
-        if (quote.pair != pair) return listOf(CandleUpdate.Rejected(CandleRejectReason.WRONG_PAIR))
+        val rejected = validateQuoteEnvelope(quote)
+        if (rejected != null) return listOf(CandleUpdate.Rejected(rejected))
         val ordinal = quote.eventOrdinal ?: return listOf(CandleUpdate.Rejected(CandleRejectReason.UNKNOWN_TIME))
-        if (!advanceEventOrdinal(ordinal)) return listOf(CandleUpdate.Rejected(CandleRejectReason.OUT_OF_ORDER))
+        if (!canAdvanceEventOrdinal(ordinal)) return listOf(CandleUpdate.Rejected(CandleRejectReason.OUT_OF_ORDER))
+        lastStreamEventOrdinal = ordinal
         return acceptQuoteCore(quote)
     }
 
     private fun acceptQuoteCore(quote: MarketQuote): List<CandleUpdate> {
         if (quote.pair != pair) return listOf(CandleUpdate.Rejected(CandleRejectReason.WRONG_PAIR))
         val quoteSession = quote.sessionId ?: return listOf(CandleUpdate.Rejected(CandleRejectReason.SESSION_NOT_STARTED))
-        if (source == null) {
-            source = quote.source
-            sessionId = quoteSession
-            connection = ConnectionState.CONNECTED
-            marketStatus = quote.marketStatus
-            sequenceGuard.beginSession(quote.source, pair, quoteSession)
-        }
         if (quote.source != source) return listOf(CandleUpdate.Rejected(CandleRejectReason.WRONG_SOURCE))
         if (quoteSession != sessionId) return listOf(CandleUpdate.Rejected(CandleRejectReason.SESSION_NOT_STARTED))
         if (connection != ConnectionState.CONNECTED) return listOf(CandleUpdate.Unavailable(quote.marketTime ?: quote.receivedAt, UnavailableReason.DISCONNECTED))
@@ -103,6 +98,8 @@ class CandleAggregator(
 
     /** Stream-aware entry point preserves close, disconnect, gap and reconnection boundaries. */
     fun accept(event: MarketDataEvent): List<CandleUpdate> {
+        val envelopeFailure = validateEventEnvelope(event)
+        if (envelopeFailure != null) return listOf(CandleUpdate.Rejected(envelopeFailure))
         val ordinal = when (event) {
             is MarketDataEvent.ConnectionChanged -> event.eventOrdinal
             is MarketDataEvent.MarketStatusChanged -> event.eventOrdinal
@@ -110,7 +107,8 @@ class CandleAggregator(
             is MarketDataEvent.Gap -> event.eventOrdinal
             is MarketDataEvent.QuoteReceived -> event.quote.eventOrdinal
         } ?: return listOf(CandleUpdate.Rejected(CandleRejectReason.UNKNOWN_TIME))
-        if (!advanceEventOrdinal(ordinal)) return listOf(CandleUpdate.Rejected(CandleRejectReason.OUT_OF_ORDER))
+        if (!canAdvanceEventOrdinal(ordinal)) return listOf(CandleUpdate.Rejected(CandleRejectReason.OUT_OF_ORDER))
+        lastStreamEventOrdinal = ordinal
         return when (event) {
             is MarketDataEvent.QuoteReceived -> acceptQuoteCore(event.quote)
             is MarketDataEvent.ConnectionChanged -> onConnection(event)
@@ -120,10 +118,56 @@ class CandleAggregator(
         }
     }
 
-    private fun advanceEventOrdinal(value: Long): Boolean {
-        if (value < 0 || (lastStreamEventOrdinal != null && value <= lastStreamEventOrdinal!!)) return false
-        lastStreamEventOrdinal = value
-        return true
+    private fun canAdvanceEventOrdinal(value: Long): Boolean =
+        value >= 0 && (lastStreamEventOrdinal == null || value > lastStreamEventOrdinal!!)
+
+    /** Rejects unrelated or invalid session transitions before consuming their stream ordinal. */
+    private fun validateEventEnvelope(event: MarketDataEvent): CandleRejectReason? {
+        val eventPair = when (event) {
+            is MarketDataEvent.ConnectionChanged -> event.pair
+            is MarketDataEvent.MarketStatusChanged -> event.pair
+            is MarketDataEvent.AvailabilityChanged -> event.pair
+            is MarketDataEvent.Gap -> event.pair
+            is MarketDataEvent.QuoteReceived -> event.quote.pair
+        }
+        if (eventPair != pair) return CandleRejectReason.WRONG_PAIR
+        val eventSource = when (event) {
+            is MarketDataEvent.ConnectionChanged -> event.source
+            is MarketDataEvent.MarketStatusChanged -> event.source
+            is MarketDataEvent.AvailabilityChanged -> event.source
+            is MarketDataEvent.Gap -> event.source
+            is MarketDataEvent.QuoteReceived -> event.quote.source
+        }
+        if (source != null && eventSource != source) return CandleRejectReason.WRONG_SOURCE
+        val eventSession = when (event) {
+            is MarketDataEvent.ConnectionChanged -> event.sessionId
+            is MarketDataEvent.MarketStatusChanged -> event.sessionId
+            is MarketDataEvent.AvailabilityChanged -> event.sessionId
+            is MarketDataEvent.Gap -> event.sessionId
+            is MarketDataEvent.QuoteReceived -> event.quote.sessionId
+        } ?: return CandleRejectReason.SESSION_NOT_STARTED
+        if (eventSession.isBlank()) return CandleRejectReason.SESSION_NOT_STARTED
+
+        val currentSession = sessionId
+        if (currentSession == null) {
+            return if (event is MarketDataEvent.ConnectionChanged && event.state == ConnectionState.CONNECTING) null
+            else CandleRejectReason.SESSION_NOT_STARTED
+        }
+        if (eventSession != currentSession) {
+            val canStartNewSession = event is MarketDataEvent.ConnectionChanged &&
+                event.state == ConnectionState.CONNECTING &&
+                connection in setOf(ConnectionState.STOPPED, ConnectionState.DISCONNECTED)
+            return if (canStartNewSession) null else CandleRejectReason.SESSION_NOT_STARTED
+        }
+        return null
+    }
+
+    private fun validateQuoteEnvelope(quote: MarketQuote): CandleRejectReason? {
+        if (quote.pair != pair) return CandleRejectReason.WRONG_PAIR
+        if (source == null) return CandleRejectReason.SESSION_NOT_STARTED
+        if (quote.source != source) return CandleRejectReason.WRONG_SOURCE
+        if (quote.sessionId == null || quote.sessionId != sessionId) return CandleRejectReason.SESSION_NOT_STARTED
+        return null
     }
 
     /** Watermarks must be monotonic; confirmed empty windows are reported, never filled. */

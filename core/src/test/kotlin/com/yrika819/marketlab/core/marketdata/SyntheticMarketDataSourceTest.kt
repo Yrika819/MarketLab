@@ -1,6 +1,7 @@
 package com.yrika819.marketlab.core.marketdata
 
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
@@ -134,6 +135,132 @@ class SyntheticMarketDataSourceTest {
         cancelledCollector.cancelAndJoin()
     }
 
+    @Test fun oldReconnectGenerationCannotTransitionOrStopTheNewRun() = runBlocking {
+        val source = source(SyntheticScenario.DISCONNECTED, interval = Duration.ofMillis(10))
+        val events = mutableListOf<MarketDataEvent>()
+        val collector = launch(start = CoroutineStart.UNDISPATCHED) { source.events.collect { events += it } }
+        val oldReconnectReady = CompletableDeferred<Unit>()
+        val releaseOldReconnect = CompletableDeferred<Unit>()
+        val newRunReady = CompletableDeferred<Unit>()
+        val releaseNewRun = CompletableDeferred<Unit>()
+        var blockOldReconnect = true
+        source.beforeReconnectActivation = {
+            if (blockOldReconnect) {
+                blockOldReconnect = false
+                oldReconnectReady.complete(Unit)
+                releaseOldReconnect.await()
+            }
+        }
+        source.beforeQuoteEmission = { sessionId ->
+            if ("-run-2" in sessionId && !newRunReady.isCompleted) {
+                newRunReady.complete(Unit)
+                releaseNewRun.await()
+            }
+        }
+
+        val oldRun = launch(start = CoroutineStart.UNDISPATCHED) { source.start() }
+        oldReconnectReady.await()
+        source.stop()
+        val newRun = launch(start = CoroutineStart.UNDISPATCHED) { source.start() }
+        newRunReady.await()
+        yield()
+        val newRunConnectIndex = events.indexOfLast {
+            it is MarketDataEvent.ConnectionChanged && it.state == ConnectionState.CONNECTING && "-run-2" in it.sessionId
+        }
+        assertTrue("run-2 connect event missing; connections=${events.filterIsInstance<MarketDataEvent.ConnectionChanged>()}", newRunConnectIndex >= 0)
+
+        releaseOldReconnect.complete(Unit)
+        yield()
+        assertEquals(ConnectionState.CONNECTED_NO_DATA, source.connectionState.value)
+        assertTrue(events.drop(newRunConnectIndex + 1).none {
+            it is MarketDataEvent.ConnectionChanged && "-run-1" in it.sessionId
+        })
+
+        releaseNewRun.complete(Unit)
+        oldRun.join(); newRun.join()
+        assertEquals(ConnectionState.STOPPED, source.connectionState.value)
+        val stoppedRun2 = events.last { it is MarketDataEvent.ConnectionChanged && it.state == ConnectionState.STOPPED }
+        assertTrue((stoppedRun2 as MarketDataEvent.ConnectionChanged).sessionId.contains("-run-2"))
+        collector.cancelAndJoin()
+    }
+
+    @Test fun sourceFlowFeedsIndependentExpectedOhlcForEveryTimeframe() = runBlocking {
+        for (timeframe in Timeframe.entries) {
+            val interval = Duration.ofSeconds(timeframe.duration.seconds / 2)
+            val config = config(SyntheticScenario.RISING, seed = 21, interval = interval, tickCount = 4)
+            val (events, updates) = integrate(config, timeframe)
+            val firstConnection = events.indexOfFirst {
+                it is MarketDataEvent.ConnectionChanged && it.state == ConnectionState.CONNECTED
+            }
+            val firstQuote = events.indexOfFirst { it is MarketDataEvent.QuoteReceived }
+            assertTrue("$timeframe CONNECTED must precede the first quote", firstConnection in 0 until firstQuote)
+            val candles = updates.filterIsInstance<CandleUpdate.Changed>().map { it.candle }.filter { it.isFinal }
+            assertEquals("$timeframe should produce two observed bars: $candles; events=$events; updates=$updates", 2, candles.size)
+            assertEquals(CandleFinalization.WATERMARK, candles[0].finalization)
+            assertEquals(CandleFinalization.SESSION_INTERRUPTED, candles[1].finalization)
+            val first = candles.first { it.start == start }
+            val second = candles.first { it.start == start.plus(timeframe.duration) }
+            assertEquals(BigDecimal("150.004"), first.open)
+            assertEquals(BigDecimal("150.006"), first.high)
+            assertEquals(BigDecimal("150.004"), first.low)
+            assertEquals(BigDecimal("150.006"), first.close)
+            assertEquals(BigDecimal("150.008"), second.open)
+            assertEquals(BigDecimal("150.010"), second.high)
+            assertEquals(BigDecimal("150.008"), second.low)
+            assertEquals(BigDecimal("150.010"), second.close)
+        }
+    }
+
+    @Test fun sourceFlowPreservesClosedGapReconnectAndOldSessionBoundaries() = runBlocking {
+        val closed = integrate(config(SyntheticScenario.MARKET_CLOSED), Timeframe.M1).updates
+        assertTrue(closed.none { it is CandleUpdate.Changed })
+        assertTrue(closed.any { it is CandleUpdate.Unavailable && it.reason == UnavailableReason.MARKET_CLOSED })
+
+        val missing = integrate(config(SyntheticScenario.MISSING, interval = Duration.ofSeconds(30)), Timeframe.M1).updates
+        assertTrue(missing.any { it is CandleUpdate.Unavailable && it.reason == UnavailableReason.DATA_GAP })
+        assertTrue(missing.any { it is CandleUpdate.Changed })
+
+        val source = SyntheticMarketDataSource(config(SyntheticScenario.DISCONNECTED, interval = Duration.ofSeconds(30)))
+        val aggregator = CandleAggregator(pair, Timeframe.M1)
+        val events = mutableListOf<MarketDataEvent>()
+        val updates = mutableListOf<CandleUpdate>()
+        val collector = launch(start = CoroutineStart.UNDISPATCHED) {
+            source.events.collect { event -> events += event; updates += aggregator.accept(event) }
+        }
+        val reconnectReady = CompletableDeferred<Unit>()
+        val releaseReconnectQuote = CompletableDeferred<Unit>()
+        source.beforeQuoteEmission = { sessionId ->
+            if (sessionId.endsWith("-reconnect") && !reconnectReady.isCompleted) {
+                reconnectReady.complete(Unit)
+                releaseReconnectQuote.await()
+            }
+        }
+        val replay = launch(start = CoroutineStart.UNDISPATCHED) { source.start() }
+        reconnectReady.await()
+        val priorQuote = events.filterIsInstance<MarketDataEvent.QuoteReceived>().last().quote
+        val currentOrdinal = events.maxOf { event -> when (event) {
+            is MarketDataEvent.ConnectionChanged -> event.eventOrdinal
+            is MarketDataEvent.MarketStatusChanged -> event.eventOrdinal
+            is MarketDataEvent.AvailabilityChanged -> event.eventOrdinal
+            is MarketDataEvent.Gap -> event.eventOrdinal
+            is MarketDataEvent.QuoteReceived -> event.quote.eventOrdinal!!
+        } }
+        val oldSessionEvent = MarketDataEvent.QuoteReceived(priorQuote.copy(eventOrdinal = currentOrdinal + 10_000))
+        assertEquals(CandleRejectReason.SESSION_NOT_STARTED,
+            (aggregator.accept(oldSessionEvent).single() as CandleUpdate.Rejected).reason)
+        releaseReconnectQuote.complete(Unit)
+        replay.join()
+        val currentSession = events.filterIsInstance<MarketDataEvent.ConnectionChanged>().last { it.state == ConnectionState.CONNECTED }.sessionId
+        assertTrue(currentSession.endsWith("-reconnect"))
+        assertTrue(updates.any { it is CandleUpdate.Changed && it.candle.sessionId == currentSession })
+        assertTrue(updates.any { it is CandleUpdate.Unavailable && it.reason == UnavailableReason.DISCONNECTED })
+        collector.cancelAndJoin()
+
+        val replayA = integrate(config(SyntheticScenario.DISCONNECTED, seed = 5), Timeframe.M5).updates
+        val replayB = integrate(config(SyntheticScenario.DISCONNECTED, seed = 5), Timeframe.M5).updates
+        assertEquals(replayA, replayB)
+    }
+
     @Test fun restartingCreatesANewSessionAndOldSessionCannotResumeGuard() = runBlocking {
         val source = source(SyntheticScenario.NORMAL)
         val events = mutableListOf<MarketDataEvent>()
@@ -190,10 +317,37 @@ class SyntheticMarketDataSourceTest {
         seed: Long = 9L,
         generationDelay: Duration = Duration.ZERO,
         transportDelay: Duration = Duration.ZERO,
-    ) = SyntheticMarketDataSource(SyntheticMarketConfig(
-        pair, seed, scenario, start,
-        generationDelay = generationDelay,
-        transportDelay = transportDelay,
-        tickCount = 8,
-    ))
+        interval: Duration = Duration.ofSeconds(1),
+        tickCount: Int = 8,
+    ) = SyntheticMarketDataSource(config(scenario, seed, generationDelay, transportDelay, interval, tickCount))
+
+    private fun config(
+        scenario: SyntheticScenario,
+        seed: Long = 9L,
+        generationDelay: Duration = Duration.ZERO,
+        transportDelay: Duration = Duration.ZERO,
+        interval: Duration = Duration.ofSeconds(1),
+        tickCount: Int = 8,
+    ) = SyntheticMarketConfig(
+        pair, seed, scenario, start, interval = interval, generationDelay = generationDelay,
+        transportDelay = transportDelay, tickCount = tickCount,
+    )
+
+    private data class IntegratedReplay(val events: List<MarketDataEvent>, val updates: List<CandleUpdate>)
+
+    private suspend fun integrate(config: SyntheticMarketConfig, timeframe: Timeframe): IntegratedReplay {
+        val source = SyntheticMarketDataSource(config)
+        val aggregator = CandleAggregator(config.pair, timeframe)
+        val events = mutableListOf<MarketDataEvent>()
+        val updates = mutableListOf<CandleUpdate>()
+        return coroutineScope {
+            val collector = launch(start = CoroutineStart.UNDISPATCHED) {
+                source.events.collect { event -> events += event; updates += aggregator.accept(event) }
+            }
+            source.start()
+            yield()
+            collector.cancelAndJoin()
+            IntegratedReplay(events.toList(), updates.toList())
+        }
+    }
 }

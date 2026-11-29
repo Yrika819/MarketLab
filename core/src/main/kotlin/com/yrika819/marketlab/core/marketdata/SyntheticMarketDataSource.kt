@@ -63,6 +63,8 @@ class SyntheticMarketDataSource(private val config: SyntheticMarketConfig) : Mar
     private var lastEventAt = config.startReceivedAt
     private var lastEventElapsedNanos = config.startElapsedNanos
     @Volatile private var activeSession: String? = null
+    internal var beforeReconnectActivation: suspend () -> Unit = {}
+    internal var beforeQuoteEmission: suspend (sessionId: String) -> Unit = {}
     private val source = QuoteSource.Synthetic(config.scenario.name.lowercase(), config.seed)
 
     override val events: Flow<MarketDataEvent> = mutableEvents.asSharedFlow()
@@ -86,12 +88,7 @@ class SyntheticMarketDataSource(private val config: SyntheticMarketConfig) : Mar
         }
         val firstSession = run.sessionId
         try {
-            emitIfActive(firstSession) {
-                mutableState.value = ConnectionState.CONNECTED_NO_DATA
-                MarketDataEvent.ConnectionChanged(
-                    ConnectionState.CONNECTED_NO_DATA, source, config.pair, firstSession, nextOrdinal(), run.receivedStart, run.elapsedStartNanos,
-                )
-            }
+            emitState(firstSession, firstSession, ConnectionState.CONNECTED_NO_DATA, run.receivedStart, run.elapsedStartNanos)
             emitIfActive(firstSession) {
                 MarketDataEvent.MarketStatusChanged(statusForScenario(), source, config.pair, firstSession,
                     nextOrdinal(), run.marketStart, run.elapsedStartNanos)
@@ -107,11 +104,13 @@ class SyntheticMarketDataSource(private val config: SyntheticMarketConfig) : Mar
                 if (!isActive(active)) break
                 if (config.scenario == SyntheticScenario.DISCONNECTED && index == quotes.size / 2) {
                     emitGap(active, rawQuote, GapReason.RECONNECT)
-                    emitState(active, ConnectionState.DISCONNECTED, rawQuote.receivedAt, rawQuote.receivedElapsedNanos)
+                    if (!emitState(active, active, ConnectionState.DISCONNECTED, rawQuote.receivedAt, rawQuote.receivedElapsedNanos)) break
                     emitAvailability(active, QuoteAvailability.DISCONNECTED, rawQuote.receivedAt, rawQuote.receivedElapsedNanos)
-                    active = sessionId(runNumber, reconnect = true)
-                    emitState(active, ConnectionState.CONNECTING, rawQuote.receivedAt, rawQuote.receivedElapsedNanos, activate = true)
-                    emitState(active, ConnectionState.CONNECTED_NO_DATA, rawQuote.receivedAt, rawQuote.receivedElapsedNanos)
+                    val reconnectedSession = sessionId(run.number, reconnect = true)
+                    beforeReconnectActivation()
+                    if (!emitState(active, reconnectedSession, ConnectionState.CONNECTING, rawQuote.receivedAt, rawQuote.receivedElapsedNanos)) break
+                    active = reconnectedSession
+                    if (!emitState(active, active, ConnectionState.CONNECTED_NO_DATA, rawQuote.receivedAt, rawQuote.receivedElapsedNanos)) break
                     emitStatus(active, statusForScenario(), rawQuote.receivedAt, rawQuote.receivedElapsedNanos)
                 }
                 if (config.scenario == SyntheticScenario.MISSING && index == 1) {
@@ -121,13 +120,16 @@ class SyntheticMarketDataSource(private val config: SyntheticMarketConfig) : Mar
                     continue
                 }
                 val quote = rawQuote.copy(sessionId = active, eventOrdinal = null)
-                emitIfActive(active) {
+                beforeQuoteEmission(active)
+                if (!isActive(active)) break
+                if (mutableState.value == ConnectionState.CONNECTED_NO_DATA &&
+                    !emitState(active, active, ConnectionState.CONNECTED, rawQuote.receivedAt, rawQuote.receivedElapsedNanos)
+                ) break
+                val emitted = emitIfActive(active) {
                     val orderedQuote = quote.copy(eventOrdinal = nextOrdinal())
                     MarketDataEvent.QuoteReceived(orderedQuote)
                 }
-                if (mutableState.value == ConnectionState.CONNECTED_NO_DATA) {
-                    emitState(active, ConnectionState.CONNECTED, rawQuote.receivedAt, rawQuote.receivedElapsedNanos)
-                }
+                if (!emitted) break
                 val stale = config.scenario == SyntheticScenario.STALE
                 val evaluatedAt = if (stale) rawQuote.receivedAt.plusSeconds(6) else rawQuote.receivedAt
                 val evaluatedElapsed = if (stale) rawQuote.receivedElapsedNanos + Duration.ofSeconds(6).toNanos() else rawQuote.receivedElapsedNanos
@@ -143,7 +145,7 @@ class SyntheticMarketDataSource(private val config: SyntheticMarketConfig) : Mar
             withContext(NonCancellable) {
                 lifecycle.withLock {
                     val session = activeSession
-                    if (session != null && (session == firstSession || session.startsWith("$firstSession-reconnect"))) {
+                    if (session != null && (session == firstSession || session == sessionId(run.number, reconnect = true))) {
                         activeSession = null
                         mutableState.value = ConnectionState.STOPPED
                         emitLocked(MarketDataEvent.ConnectionChanged(
@@ -169,11 +171,13 @@ class SyntheticMarketDataSource(private val config: SyntheticMarketConfig) : Mar
     private var ordinal = 0L
     private fun nextOrdinal() = ordinal++
 
-    private suspend fun emitIfActive(sessionId: String, event: () -> MarketDataEvent) {
+    private suspend fun emitIfActive(sessionId: String, event: () -> MarketDataEvent): Boolean =
         lifecycle.withLock {
-            if (activeSession == sessionId) emitLocked(event())
+            if (activeSession != sessionId) false else {
+                emitLocked(event())
+                true
+            }
         }
-    }
 
     private suspend fun emitLocked(event: MarketDataEvent) {
         mutableEvents.emit(event)
@@ -186,12 +190,22 @@ class SyntheticMarketDataSource(private val config: SyntheticMarketConfig) : Mar
         }
     }
 
-    private suspend fun emitState(sessionId: String, state: ConnectionState, at: Instant, elapsed: Long, activate: Boolean = false) {
-        emitIfActive(activeSession ?: sessionId) {
-            if (activate) activeSession = sessionId
-            mutableState.value = state
-            MarketDataEvent.ConnectionChanged(state, source, config.pair, sessionId, nextOrdinal(), at, elapsed)
-        }
+    private suspend fun emitState(
+        expectedSessionId: String,
+        nextSessionId: String,
+        state: ConnectionState,
+        at: Instant,
+        elapsed: Long,
+    ): Boolean = lifecycle.withLock {
+        if (activeSession != expectedSessionId || nextSessionId.isBlank() ||
+            (nextSessionId != expectedSessionId && state != ConnectionState.CONNECTING)
+        ) return@withLock false
+        activeSession = nextSessionId
+        mutableState.value = state
+        emitLocked(
+            MarketDataEvent.ConnectionChanged(state, source, config.pair, nextSessionId, nextOrdinal(), at, elapsed),
+        )
+        true
     }
 
     private suspend fun emitStatus(sessionId: String, status: MarketStatus, at: Instant, elapsed: Long) = emitIfActive(sessionId) {

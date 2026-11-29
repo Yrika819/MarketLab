@@ -52,6 +52,9 @@ class QuoteSequenceGuard {
         policy: FreshnessPolicy = FreshnessPolicy(),
     ): QuoteAcceptance {
         val sessionId = quote.sessionId ?: return QuoteAcceptance.Rejected(QuoteRejection.SESSION_NOT_STARTED)
+        val key = Key(quote.source, quote.pair)
+        val state = states[key] ?: return QuoteAcceptance.Rejected(QuoteRejection.SESSION_NOT_STARTED)
+        if (state.sessionId != sessionId) return QuoteAcceptance.Rejected(QuoteRejection.SESSION_NOT_STARTED)
         val eventOrdinal = quote.eventOrdinal ?: return QuoteAcceptance.Rejected(QuoteRejection.UNKNOWN_TIME)
         val marketTime = quote.marketTime ?: return QuoteAcceptance.Rejected(QuoteRejection.UNKNOWN_TIME)
         val generatedAt = quote.generatedAt ?: return QuoteAcceptance.Rejected(QuoteRejection.UNKNOWN_TIME)
@@ -61,9 +64,6 @@ class QuoteSequenceGuard {
         if (now < quote.receivedAt || nowElapsedNanos < quote.receivedElapsedNanos) {
             return QuoteAcceptance.Rejected(QuoteRejection.CLOCK_REGRESSION)
         }
-        val key = Key(quote.source, quote.pair)
-        val state = states[key] ?: return QuoteAcceptance.Rejected(QuoteRejection.SESSION_NOT_STARTED)
-        if (state.sessionId != sessionId) return QuoteAcceptance.Rejected(QuoteRejection.SESSION_NOT_STARTED)
         val previous = state.last
         if (previous != null) {
             val previousEvent = previous.eventOrdinal ?: return QuoteAcceptance.Rejected(QuoteRejection.UNKNOWN_TIME)

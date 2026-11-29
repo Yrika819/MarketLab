@@ -76,6 +76,24 @@ class MarketDataModelsTest {
         assertEquals(QuoteRejection.OUT_OF_ORDER, (guard.accept(reversed, time.plusSeconds(1), 4) as QuoteAcceptance.Rejected).reason)
     }
 
+    @Test fun unstartedAndMismatchedSessionsAreRejectedBeforeQuoteFieldsOrOrdinals() {
+        val guard = QuoteSequenceGuard()
+        val futureUnstarted = quote(marketTime = time.plusSeconds(1), generatedAt = time.plusSeconds(2),
+            receivedAt = time.plusSeconds(3), eventOrdinal = 50_000, sequence = 50_000)
+        assertEquals(QuoteRejection.SESSION_NOT_STARTED,
+            (guard.accept(futureUnstarted, time, 0) as QuoteAcceptance.Rejected).reason)
+
+        guard.beginSession(source, pair, session)
+        val futureWrongSession = futureUnstarted.copy(sessionId = "wrong-session", eventOrdinal = 50_001)
+        assertEquals(QuoteRejection.SESSION_NOT_STARTED,
+            (guard.accept(futureWrongSession, time, 0) as QuoteAcceptance.Rejected).reason)
+        val valid = quote(eventOrdinal = 1, sequence = 1)
+        assertTrue(guard.accept(valid, time, 0) is QuoteAcceptance.Accepted)
+        val next = quote(marketTime = time.plusSeconds(1), generatedAt = time.plusSeconds(1),
+            receivedAt = time.plusSeconds(1), eventOrdinal = 2, sequence = 2, elapsed = 1)
+        assertTrue(guard.accept(next, time.plusSeconds(1), 1) is QuoteAcceptance.Accepted)
+    }
+
     @Test fun gapOnlyRecoversOnFreshValidPriceAndNewSessionResetsSourceSequence() {
         val guard = QuoteSequenceGuard()
         guard.beginSession(source, pair, session)
