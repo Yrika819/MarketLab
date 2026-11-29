@@ -32,7 +32,7 @@ Unit-test XML and Android Lint report are also retained as artifacts in the same
 
 ## Android Formal
 
-Formal run [46260777592](https://github.com/Yrika819/MarketLab/actions/runs/46260777592) targets the code at `1638d0d2178ba38c79aac15a1b0e4692927e6050` with API 26 and API 36 x86_64 emulators. At report preparation, both matrix jobs were still running the emulator action; therefore results and executed test counts are **IN PROGRESS**, not PASS. Their eventual results are separate from Required CI.
+Formal run [46260777592](https://github.com/Yrika819/MarketLab/actions/runs/46260777592) for code HEAD `1638d0d2178ba38c79aac15a1b0e4692927e6050` was cancelled when the PR advanced. Replacement run [46261464949](https://github.com/Yrika819/MarketLab/actions/runs/46261464949) targets documentation HEAD `d7a97690a4ecd04aae9637461e5c7f626d783bbb`, which has identical application code, and runs API 26 and API 36 x86_64 emulators. At report preparation, both matrix jobs were still running the emulator action; therefore results and executed test counts are **IN PROGRESS**, not PASS. Their eventual results are separate from Required CI.
 
 ## Environment and safety
 
