@@ -1,7 +1,7 @@
 # MarketLab Phase 0 — research and design
 
 **Research snapshot:** 2026-11-29  
-**Scope:** research, product/system design and a single-request, read-only public-data schema PoC. Phase 1A common-core work is authorized separately; this document alone does not authorize live-feed integration or production feature implementation.
+**Scope:** research, product/system design and a single-request, read-only public-data schema PoC. The Owner separately authorized Phase 1A common-core work. This document does not authorize live-feed integration, real market price retention, or production feature implementation.
 
 ## 1. Decisions and boundaries
 
@@ -9,7 +9,7 @@
 - The only market-data integration candidate in this phase is GMO Coin's unauthenticated FX Public API. Private APIs, API keys, credentials and order routes are out of scope.
 - The PoC performs one HTTPS GET of the public ticker, validates response structure, prints no prices and stores no response. It does not establish a right to archive, display or redistribute live quotes.
 - Preserve SAF-001 through SAF-010 from [AGENTS.md](../../AGENTS.md). No paid service or billing is proposed.
-- Phase 1 is not authorized. Implementation of the designed app, quote persistence, ongoing polling, simulation UI and any trading engine requires a separate Owner decision.
+- Phase 1A is authorized only for the provider-independent synthetic common core. Phase 1B live-feed use, live-price persistence/display, ongoing polling and market-data-backed virtual execution require separate Owner approval and data-rights clearance.
 
 ## 2. GMO Coin FX public API and conditions
 
@@ -70,7 +70,7 @@ Compose UI → ViewModel / screen state → domain use cases → core simulation
 ```
 
 - `:app` owns Compose screens, navigation, lifecycle-aware ViewModels, permissions and Android-specific adapters.
-- `:core` remains a pure Kotlin/JVM domain boundary for quote value objects, deterministic calculations, order/fill simulation, validation and clocks. Keep networking and Android APIs out of `:core`.
+- `:core` remains a pure Kotlin/JVM domain boundary for quote value objects, deterministic calculations, order/fill simulation, validation and clocks. Keep networking and Android APIs out of `:core`; a read-only market source exposes only a Kotlin `Flow<MarketDataEvent>` (connection, market, availability, gap and quote events) plus explicit suspend `start()` and `stop()` lifecycle calls.
 - A data source interface separates fake/replay data from the future public API adapter. A repository exposes freshness and availability state, not only a number.
 - A persistence adapter is not part of MVP until data retention rights and retention period are established. Virtual account persistence can be local and user-controlled, isolated from market data storage.
 - Inject time, quote source and simulation rule version to make results reproducible. UI renders stale/closed/unavailable states and keeps the virtual-only label prominent.
@@ -124,7 +124,7 @@ Phase 0 has no production service-level objective. Milestones for later phases s
 3. Select the simulator convention (all-or-nothing, one quote per fill, freshness threshold, slippage scenarios, FIFO close allocation) and review its educational disclosures.
 4. Define what “always monitoring” means on Android and accept its foreground notification, user controls, battery and platform limitations.
 5. Decide local ledger export/reset expectations and whether any historical quote data is permitted.
-6. Approve Phase 1 scope only after reviewing this Draft PR; this Phase 0 work does not grant that approval.
+6. Phase 1A has separate Owner approval; Phase 1B and later phases remain unapproved and require their own review.
 
 ## Sources checked 2026-11-29
 
@@ -144,24 +144,24 @@ This is the MarketLab provider-independent contract. Provider adapters translate
 ### 12.1 Identity, pair and prices
 
 - `QuoteSource` is an explicit identity (`Synthetic(seed, scenarioId)` or a named public provider adapter). Source identity is mandatory on quotes, candles and diagnostics. Synthetic data must always be labeled synthetic and must not masquerade as broker data.
-- `CurrencyPair` is an immutable base/quote pair of three-letter uppercase ISO 4217 currency codes. Parsing validates exactly two recognized codes and rejects equal base/quote currencies. Supported pairs are an explicit catalog; arbitrary strings cannot silently create an instrument. Pair metadata supplies the permitted price tick/scale for a source; precision is not inferred by converting through `Double`.
-- Bid and ask use `BigDecimal`, parsed directly from source decimal text. Both must be positive, finite by construction, and aligned to the source/pair tick. A quote with `bid > ask` is invalid and rejected. `bid == ask` is permitted only if the source provides it; synthetic scenarios may deliberately emit zero spread and label it.
+- `CurrencyPair` is an immutable base/quote pair of three-letter uppercase ISO 4217 currency codes. Parsing validates exactly two recognized codes and rejects equal base/quote currencies. Pair metadata is a separate explicit catalog; arbitrary strings cannot silently create an instrument. Price increment is supplied per source/instrument and precision is never inferred by converting through `Double`.
+- Bid and ask use `BigDecimal`, parsed directly from source decimal text, with a `priceIncrement` carried alongside them. Both must be positive and exact multiples of that increment. A quote with `bid > ask` is invalid and rejected. `bid == ask` is permitted only if the source provides it; synthetic scenarios may deliberately emit zero spread and label it.
 - Common types do not encode GMO order sizes, account leverage or broker margin rules. Those are provider/product facts and are not part of the generic quote contract.
 
 ### 12.2 Time, freshness and availability
 
-- `MarketQuote.marketTime` is the source's event/quote time as UTC `Instant`; `receivedAt` is the local wall-clock UTC instant at receipt. An internal monotonic elapsed-time value is used for age measurement so device clock adjustments do not make an old quote fresh. Never substitute receive time for a missing source time.
-- A source time later than receive time is `INVALID_FUTURE` and is never executable. A missing, unparseable or out-of-range time is invalid. Equal market and receive instants are allowed.
-- Default freshness policy for the initial synthetic/adapter contract: age `0..5s` is `FRESH`; age `>5..30s` is `STALE`; age `>30s` is `UNAVAILABLE`. These are MarketLab policy defaults, not GMO guarantees. A future provider can supply a different explicitly versioned policy, but cannot weaken the no-old/no-future execution gate.
+- `MarketQuote.marketTime` is the source's event/quote time, `generatedAt` is source generation time, and `receivedAt` is local wall-clock receipt time; local monotonic receipt time is stored separately. Market age, generation-to-receipt delay, and age since receipt are assessed independently. Never substitute another timestamp for an unknown market or generation time.
+- A market or generation timestamp later than receipt, a wall-clock observation before receipt or regressing against its captured snapshot, or a regressing monotonic observation fails closed. Equal market and receive wall instants are allowed only as timestamps; later execution still requires a later event ordinal and monotonic receipt proof.
+- Default freshness policy for the initial synthetic/adapter contract: age `0..5s` is `FRESH`; age `>5..30s` is `STALE`; age `>30s` is `UNAVAILABLE`. These are MarketLab policy defaults, not GMO guarantees. A future provider can supply a different explicitly versioned policy, but cannot weaken the no-old/no-future execution gate. `QuoteAvailability` combines freshness, market state, connection state and gap state into distinct `NO_DATA`, `AVAILABLE`, `STALE`, `MARKET_CLOSED`, `DISCONNECTED`, `DATA_UNAVAILABLE` and `INVALID` outcomes.
 - `MarketStatus` (`OPEN`, `CLOSED`, `UNKNOWN`) is independent from `ConnectionState`. A closed market can still have an open transport and a last quote; it cannot produce an executable quote. `ConnectionState` distinguishes `STOPPED`, `CONNECTING`, `CONNECTED_NO_DATA`, `CONNECTED`, and `DISCONNECTED`.
 - Quote unavailability reasons are explicit: `NO_DATA`, `STALE`, `MARKET_CLOSED`, `DISCONNECTED`, `INVALID`, or `GAP`. UI may show the last quote as historical context only with its age/status; execution consumers receive no eligible quote.
 
 ### 12.3 Sequence, gaps and reconnection
 
-- Every source event is validated before publication. Deduplicate by `(source, pair, marketTime, bid, ask)`; exact duplicates are ignored and counted. For a source/pair, a strictly older market time is out-of-order and rejected. Equal-time but changed prices are accepted only if the provider contract defines that behavior; otherwise reject as ambiguous. The synthetic provider has deterministic sequence numbers to exercise duplicates and reversals.
+- Every source event is validated before publication. `QuoteSequenceGuard` scopes state by source/pair and explicit session, compares decimal prices numerically (`BigDecimal.compareTo`), and rejects scale-equivalent duplicates. Strictly older market time, non-advancing local event ordinal/monotonic receipt, or invalid provider sequence is rejected. A changed quote at the same market timestamp is accepted only when provider sequence and later local event/receipt order prove the order; otherwise it is ambiguous. Local event ordinals remain monotonic across sessions; provider sequence may reset only at an explicit session boundary.
 - A missing expected update creates a gap. The stream emits a gap/availability state; consumers do not interpolate prices or candles. No eligible quote exists until a fresh valid update arrives after the gap.
 - State flow: `STOPPED → CONNECTING → CONNECTED_NO_DATA → CONNECTED`; `CONNECTED` can publish `FRESH`, then degrade to `STALE` and `UNAVAILABLE` as age crosses policy thresholds. Transport loss moves to `DISCONNECTED` while preserving the previous quote only as stale context. Reconnection returns to `CONNECTED_NO_DATA`; it must receive and validate a fresh quote before returning to `CONNECTED`/executable state. Stop from any state cancels the source and ends in `STOPPED`.
-- A future virtual order may fill only from a valid `FRESH`, `OPEN`, post-submission quote, received after order acceptance, with monotonic sequence/time and no gap. Old snapshots, future timestamps, missing quotes, disconnection, close state and invalid values all block new fills. Price selection is ask for buy and bid for sell. This policy does not claim an exact match to any FX provider's execution.
+- A future virtual order may fill only from a newly captured, current `MarketDataSnapshot` and valid `FRESH`, `OPEN`, post-acceptance quote with later local event ordinal and monotonic receipt, matching source/pair/session, connected state, and no gap. Cached `QuoteReadiness` is display-only and cannot authorize fills. Old snapshots, future/unknown times, missing quotes, disconnection, closed/unknown market state and invalid values all block fills. Price selection is ask for buy and bid for sell. This policy does not claim an exact match to any FX provider's execution.
 
 ### 12.4 Provider-specific facts versus common policy
 
@@ -195,6 +195,14 @@ The official API guide confirms that Public API access does not require authenti
 
 外部問い合わせはOwner承認前に送信しません。許諾回答を受けた場合は、対象用途・期間・地域・配信形態・表示帰属・保存条件を記録し、該当する用途だけを有効化します。
 
+### 12.6 Synthetic replay and OHLC contract for Phase 1A
+
+- `SyntheticMarketDataSource` is a finite replay source. It accepts a fixed seed, pair, start timestamps, tick increment and named scenario; it has no network client or wall-clock random input. Same configuration yields identical event/quote sequences. Every quote and candle carries `QuoteSource.Synthetic(scenarioId, seed)`, a session identity and a source-local event ordinal. Concurrent starts are idempotent, stop/cancellation fence the active session, finite completion stops the source, and multiple collectors observe one multicast stream.
+- Supported scenarios cover seeded normal movement, rising/falling movement, a shock, spread widening, market closed, disconnect/reconnect, stale availability, missing updates, exact duplicates and an older out-of-order event. Each anomaly is an explicit event/availability state; it is not repaired by fabricating a price.
+- The source Flow carries connection, market-status, availability, gap and quote events, all session-tagged and ordered by the source-local event ordinal. `start()` and `stop()` are explicit suspend lifecycle calls. There is no order, private API, credential or arbitrary endpoint capability on the interface.
+- `Timeframe` is limited to 1m, 5m, 15m and 1h. Windows are UTC epoch-aligned and half-open `[start, end)`. `CandleAggregator` defaults to MID `(bid + ask) / 2`; BID and ASK are explicit alternatives. It emits a provisional candle on each eligible quote and finalizes on a monotonic watermark. Coverage tracking emits `MissingPeriod` after finalization even when no bar is open. Late quotes for watermarked or interrupted windows are rejected before they can mutate sequence/gap state. Closure, gap, disconnect and reconnect causes are distinct; interrupted bars are labeled and sessions are never mixed.
+- OHLC values use exact `BigDecimal`; each candle retains pair, source, timeframe, UTC start and selected basis. There is no volume field because ticker ticks are not traded-volume observations.
+
 ## 13. Updated development roadmap
 
 | Phase | Scope | Deliverable | Gate |
@@ -202,7 +210,7 @@ The official API guide confirms that Public API access does not require authenti
 | 0-R1 | Complete common quote contract, data-rights decision table and staged roadmap | Updated design and unsent inquiry draft | Phase 0 is integrated; usage rights remain an explicit open item |
 | 1A | Provider-independent market-data types, read-only Flow contract, deterministic synthetic source, OHLC generation and anomaly state handling | JVM core, tests, Cloud verification, CI and Draft PR | `MARKETLAB_PHASE_1A_COMPLETE`; Owner separately decides whether to merge |
 | 1B | GMO read-only public feed integration, persisted/live quote display and live-price virtual simulation | Not in 1A | Separate Owner approval and data-use rights confirmation required first |
-| 2 | Virtual order/fill ledger using only the approved quote contract; educational and replay validation | Separate scope proposal | Owner approval after 1A and any 1B decision |
+| 2A | Synthetic-only pure Kotlin/JVM virtual execution and JPY ledger design; implementation is separately gated | `docs/phase-2a/PHASE_2A_VIRTUAL_LEDGER_DESIGN.md` (design only in this task) | Separate implementation instruction after PR #3 integration review; no live data dependency |
 | 3 | Android lifecycle, battery, accessibility and operational readiness for the approved experience | Validation plan and evidence | Owner approval; no 24/7 service guarantee without evidence |
 | 4 | Virtual-only release decision | Release candidate and disclosures | Separate explicit Owner approval; real-money paths remain permanently prohibited |
 
@@ -213,5 +221,5 @@ Phase 1A is independent of the GMO usage-rights decision: synthetic market data 
 - GMO terms do not conclusively answer local display, storage, virtual P/L use or redistribution. The inquiry draft above is pending Owner decision and has not been sent.
 - Public REST rate limits were not specified in the reviewed reference; do not treat that as unlimited access.
 - Broker rules and API constraints can change. If Phase 1B is considered later, re-check the official API guide, product rules and terms at that time.
-- The proposed simulator is intentionally simplified: one quote/all-or-nothing virtual fills, no broker queue/liquidity model, explicit slippage scenarios, and adverse handling of ambiguous candles. It is not a guarantee of actual FX execution.
-- Phase 1B, Phase 2, always-on monitoring, live-price retention and production UI remain separate decisions.
+- The proposed simulator is intentionally simplified and will use synthetic inputs, FIFO and partial closes; it has no broker queue/liquidity model and is not a guarantee of actual FX execution.
+- Phase 1B, Phase 2A implementation, always-on monitoring, live-price retention and production UI remain separate decisions. Phase 2A does not authorize Phase 1B or any real-market data use.
