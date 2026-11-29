@@ -5,38 +5,32 @@ import java.time.Duration
 import java.time.Instant
 import java.util.Currency
 
-/** A validated ISO 4217 base/quote pair. Provider-specific tick sizes do not belong here. */
+/** A validated ISO 4217 base/quote pair. */
 data class CurrencyPair(val base: String, val quote: String) {
     val code: String get() = "$base/$quote"
 
     init {
-        require(base.matches(CURRENCY_CODE) && quote.matches(CURRENCY_CODE)) {
-            "Currency codes must be three uppercase ISO 4217 letters"
-        }
+        require(base.matches(CURRENCY_CODE) && quote.matches(CURRENCY_CODE))
         Currency.getInstance(base)
         Currency.getInstance(quote)
-        require(base != quote) { "Base and quote currencies must differ" }
+        require(base != quote)
     }
 
     companion object {
-        fun of(base: String, quote: String): CurrencyPair = CurrencyPair(base, quote)
-
+        fun of(base: String, quote: String) = CurrencyPair(base, quote)
         fun parse(value: String): CurrencyPair {
             val parts = value.split('/')
             require(parts.size == 2) { "Pair must use BASE/QUOTE format" }
             return of(parts[0], parts[1])
         }
-
         private val CURRENCY_CODE = Regex("[A-Z]{3}")
     }
 }
 
-/** Source identity is carried into every quote and candle; synthetic data is never anonymous. */
 sealed interface QuoteSource {
     data class Synthetic(val scenarioId: String, val seed: Long) : QuoteSource {
         init { require(scenarioId.isNotBlank()) }
     }
-
     data class PublicProvider(val providerId: String) : QuoteSource {
         init { require(providerId.isNotBlank()) }
     }
@@ -44,36 +38,44 @@ sealed interface QuoteSource {
 
 enum class MarketStatus { OPEN, CLOSED, UNKNOWN }
 enum class ConnectionState { STOPPED, CONNECTING, CONNECTED_NO_DATA, CONNECTED, DISCONNECTED }
-enum class QuoteFreshness { FRESH, STALE, UNAVAILABLE, INVALID_FUTURE }
+enum class QuoteFreshness { FRESH, STALE, UNAVAILABLE, INVALID_FUTURE, CLOCK_REGRESSION }
 enum class QuoteAvailability { NO_DATA, AVAILABLE, STALE, MARKET_CLOSED, DISCONNECTED, DATA_UNAVAILABLE, INVALID }
 enum class GapReason { MISSING_UPDATE, RECONNECT, INVALID_SEQUENCE }
 enum class PriceBasis { BID, ASK, MID }
 
-/** Tick values remain exact decimal strings/BigDecimal throughout the calculation path. */
+/**
+ * Source/exchange time, source generation time, local wall receipt time and local monotonic receipt
+ * time are distinct. Missing source or generation time is representable for diagnostics, but is
+ * never eligible for execution.
+ */
 data class MarketQuote(
     val pair: CurrencyPair,
     val bid: BigDecimal,
     val ask: BigDecimal,
-    /** Exact price step supplied by instrument metadata; never guessed from a binary float. */
     val priceIncrement: BigDecimal,
-    val marketTime: Instant,
+    val marketTime: Instant?,
+    val generatedAt: Instant?,
     val receivedAt: Instant,
     val receivedElapsedNanos: Long,
     val source: QuoteSource,
     val sequence: Long?,
+    val sessionId: String?,
+    val eventOrdinal: Long?,
     val marketStatus: MarketStatus,
 ) {
     val spread: BigDecimal get() = ask.subtract(bid)
 
     init {
-        require(bid.signum() > 0) { "Bid must be positive" }
-        require(ask.signum() > 0) { "Ask must be positive" }
-        require(bid <= ask) { "Bid must not exceed ask" }
-        require(priceIncrement.signum() > 0) { "Price increment must be positive" }
-        require(bid.remainder(priceIncrement).signum() == 0) { "Bid is not aligned to the price increment" }
-        require(ask.remainder(priceIncrement).signum() == 0) { "Ask is not aligned to the price increment" }
-        require(receivedElapsedNanos >= 0) { "Monotonic receive time cannot be negative" }
-        require(sequence == null || sequence >= 0) { "Sequence cannot be negative" }
+        require(bid.signum() > 0)
+        require(ask.signum() > 0)
+        require(bid <= ask)
+        require(priceIncrement.signum() > 0)
+        require(bid.remainder(priceIncrement).signum() == 0)
+        require(ask.remainder(priceIncrement).signum() == 0)
+        require(receivedElapsedNanos >= 0)
+        require(sequence == null || sequence >= 0)
+        require(sessionId == null || sessionId.isNotBlank())
+        require(eventOrdinal == null || eventOrdinal >= 0)
     }
 
     companion object {
@@ -81,99 +83,161 @@ data class MarketQuote(
             pair: CurrencyPair,
             bid: BigDecimal,
             ask: BigDecimal,
-            marketTime: Instant,
+            marketTime: Instant?,
             receivedAt: Instant,
             receivedElapsedNanos: Long,
             source: QuoteSource,
             sequence: Long? = null,
             marketStatus: MarketStatus = MarketStatus.UNKNOWN,
             priceIncrement: BigDecimal,
-        ): MarketQuote {
-            return MarketQuote(pair, bid, ask, priceIncrement, marketTime, receivedAt, receivedElapsedNanos, source, sequence, marketStatus)
-        }
+            generatedAt: Instant? = null,
+            sessionId: String? = null,
+            eventOrdinal: Long? = null,
+        ) = MarketQuote(
+            pair, bid, ask, priceIncrement, marketTime, generatedAt, receivedAt,
+            receivedElapsedNanos, source, sequence, sessionId, eventOrdinal, marketStatus,
+        )
     }
 }
 
 data class FreshnessPolicy(
     val freshThrough: Duration = Duration.ofSeconds(5),
     val staleThrough: Duration = Duration.ofSeconds(30),
+    val maxGenerationToReceive: Duration = Duration.ofSeconds(5),
 ) {
     init {
         require(!freshThrough.isNegative && !freshThrough.isZero)
         require(staleThrough >= freshThrough)
+        require(!maxGenerationToReceive.isNegative)
     }
 }
+
+data class QuoteTimeAssessment(
+    val freshness: QuoteFreshness,
+    val marketAge: Duration?,
+    val generationToReceiveDelay: Duration?,
+    val receiveAgeMonotonic: Duration?,
+)
 
 object QuoteFreshnessEvaluator {
-    fun classify(quote: MarketQuote, now: Instant, nowElapsedNanos: Long, policy: FreshnessPolicy): QuoteFreshness {
-        if (quote.marketTime > quote.receivedAt || quote.marketTime > now || now < quote.receivedAt) {
-            return QuoteFreshness.INVALID_FUTURE
+    fun assess(
+        quote: MarketQuote,
+        now: Instant,
+        nowElapsedNanos: Long,
+        policy: FreshnessPolicy,
+    ): QuoteTimeAssessment {
+        val marketTime = quote.marketTime
+            ?: return QuoteTimeAssessment(QuoteFreshness.UNAVAILABLE, null, null, null)
+        val generatedAt = quote.generatedAt
+            ?: return QuoteTimeAssessment(QuoteFreshness.UNAVAILABLE, null, null, null)
+        if (marketTime > generatedAt || generatedAt > quote.receivedAt || marketTime > now) {
+            return QuoteTimeAssessment(QuoteFreshness.INVALID_FUTURE, null, null, null)
         }
-        if (nowElapsedNanos < quote.receivedElapsedNanos) return QuoteFreshness.INVALID_FUTURE
-        val ageNanos = nowElapsedNanos - quote.receivedElapsedNanos
-        return when {
-            ageNanos <= policy.freshThrough.toNanos() -> QuoteFreshness.FRESH
-            ageNanos <= policy.staleThrough.toNanos() -> QuoteFreshness.STALE
+        if (now < quote.receivedAt || nowElapsedNanos < quote.receivedElapsedNanos) {
+            return QuoteTimeAssessment(QuoteFreshness.CLOCK_REGRESSION, null, null, null)
+        }
+        val marketAge = Duration.between(marketTime, now)
+        val transportDelay = Duration.between(generatedAt, quote.receivedAt)
+        val receiveAge = Duration.ofNanos(nowElapsedNanos - quote.receivedElapsedNanos)
+        if (transportDelay > policy.maxGenerationToReceive) {
+            return QuoteTimeAssessment(QuoteFreshness.UNAVAILABLE, marketAge, transportDelay, receiveAge)
+        }
+        val conservativeAge = maxOf(marketAge, receiveAge)
+        val freshness = when {
+            conservativeAge <= policy.freshThrough -> QuoteFreshness.FRESH
+            conservativeAge <= policy.staleThrough -> QuoteFreshness.STALE
             else -> QuoteFreshness.UNAVAILABLE
         }
+        return QuoteTimeAssessment(freshness, marketAge, transportDelay, receiveAge)
+    }
+
+    fun classify(quote: MarketQuote, now: Instant, nowElapsedNanos: Long, policy: FreshnessPolicy) =
+        assess(quote, now, nowElapsedNanos, policy).freshness
+}
+
+/** A point-in-time source snapshot; execution code must obtain a current one for each decision. */
+data class MarketDataSnapshot(
+    val source: QuoteSource,
+    val pair: CurrencyPair,
+    val sessionId: String,
+    val latestQuote: MarketQuote?,
+    val connection: ConnectionState,
+    val marketStatus: MarketStatus,
+    val gapActive: Boolean,
+    val observedAt: Instant,
+    val observedElapsedNanos: Long,
+    val revision: Long,
+    val lastEventOrdinal: Long?,
+    val latestQuoteOrdinal: Long? = latestQuote?.eventOrdinal,
+) {
+    init {
+        require(sessionId.isNotBlank())
+        require(observedElapsedNanos >= 0 && revision >= 0)
+        require(lastEventOrdinal == null || lastEventOrdinal >= 0)
+        require(latestQuoteOrdinal == latestQuote?.eventOrdinal)
+        require(latestQuoteOrdinal == null || lastEventOrdinal != null && lastEventOrdinal >= latestQuoteOrdinal)
     }
 }
 
-class QuoteReadiness internal constructor(val quote: MarketQuote?, val availability: QuoteAvailability)
+data class QuoteReadiness(
+    val snapshot: MarketDataSnapshot,
+    val availability: QuoteAvailability,
+    val freshness: QuoteFreshness?,
+    val evaluatedAt: Instant,
+    val evaluatedElapsedNanos: Long,
+)
 
 object QuoteAvailabilityEvaluator {
     fun classify(
-        quote: MarketQuote?,
-        connection: ConnectionState,
-        gapActive: Boolean,
+        snapshot: MarketDataSnapshot,
         now: Instant,
         nowElapsedNanos: Long,
         policy: FreshnessPolicy = FreshnessPolicy(),
     ): QuoteReadiness {
+        val quote = snapshot.latestQuote
+        val assessment = quote?.let { QuoteFreshnessEvaluator.assess(it, now, nowElapsedNanos, policy) }
         val availability = when {
-            connection == ConnectionState.DISCONNECTED -> QuoteAvailability.DISCONNECTED
-            gapActive -> QuoteAvailability.DATA_UNAVAILABLE
-            connection != ConnectionState.CONNECTED -> QuoteAvailability.NO_DATA
+            snapshot.connection == ConnectionState.DISCONNECTED || snapshot.connection == ConnectionState.STOPPED -> QuoteAvailability.DISCONNECTED
+            snapshot.gapActive -> QuoteAvailability.DATA_UNAVAILABLE
+            snapshot.connection != ConnectionState.CONNECTED -> QuoteAvailability.NO_DATA
             quote == null -> QuoteAvailability.NO_DATA
-            quote.marketTime > quote.receivedAt || quote.marketTime > now -> QuoteAvailability.INVALID
-            quote.marketStatus == MarketStatus.CLOSED -> QuoteAvailability.MARKET_CLOSED
-            quote.marketStatus != MarketStatus.OPEN -> QuoteAvailability.DATA_UNAVAILABLE
-            else -> when (QuoteFreshnessEvaluator.classify(quote, now, nowElapsedNanos, policy)) {
-                QuoteFreshness.FRESH -> QuoteAvailability.AVAILABLE
-                QuoteFreshness.STALE -> QuoteAvailability.STALE
-                QuoteFreshness.UNAVAILABLE -> QuoteAvailability.DATA_UNAVAILABLE
-                QuoteFreshness.INVALID_FUTURE -> QuoteAvailability.INVALID
-            }
+            quote.source != snapshot.source || quote.pair != snapshot.pair || quote.sessionId != snapshot.sessionId -> QuoteAvailability.INVALID
+            snapshot.marketStatus == MarketStatus.CLOSED -> QuoteAvailability.MARKET_CLOSED
+            snapshot.marketStatus != MarketStatus.OPEN || quote.marketStatus != MarketStatus.OPEN -> QuoteAvailability.DATA_UNAVAILABLE
+            assessment?.freshness == QuoteFreshness.FRESH -> QuoteAvailability.AVAILABLE
+            assessment?.freshness == QuoteFreshness.STALE -> QuoteAvailability.STALE
+            assessment?.freshness == QuoteFreshness.UNAVAILABLE -> QuoteAvailability.DATA_UNAVAILABLE
+            else -> QuoteAvailability.INVALID
         }
-        return QuoteReadiness(quote, availability)
+        return QuoteReadiness(snapshot, availability, assessment?.freshness, now, nowElapsedNanos)
     }
 }
 
 sealed interface MarketDataEvent {
-    data class ConnectionChanged(val state: ConnectionState) : MarketDataEvent
-    data class MarketStatusChanged(val status: MarketStatus) : MarketDataEvent
+    data class ConnectionChanged(val state: ConnectionState, val source: QuoteSource, val pair: CurrencyPair, val sessionId: String, val eventOrdinal: Long, val at: Instant, val elapsedNanos: Long) : MarketDataEvent
+    data class MarketStatusChanged(val status: MarketStatus, val source: QuoteSource, val pair: CurrencyPair, val sessionId: String, val eventOrdinal: Long, val at: Instant, val elapsedNanos: Long) : MarketDataEvent
     data class AvailabilityChanged(
         val source: QuoteSource,
         val pair: CurrencyPair,
+        val sessionId: String,
+        val eventOrdinal: Long,
         val availability: QuoteAvailability,
         val evaluatedAt: Instant,
         val evaluatedElapsedNanos: Long,
     ) : MarketDataEvent
     data class QuoteReceived(val quote: MarketQuote) : MarketDataEvent
-    data class Gap(val source: QuoteSource, val pair: CurrencyPair, val detectedAt: Instant, val reason: GapReason) : MarketDataEvent
+    data class Gap(val source: QuoteSource, val pair: CurrencyPair, val sessionId: String, val eventOrdinal: Long, val detectedAt: Instant, val elapsedNanos: Long, val reason: GapReason) : MarketDataEvent
 }
 
 enum class Timeframe(val duration: Duration) {
-    M1(Duration.ofMinutes(1)),
-    M5(Duration.ofMinutes(5)),
-    M15(Duration.ofMinutes(15)),
-    H1(Duration.ofHours(1)),
+    M1(Duration.ofMinutes(1)), M5(Duration.ofMinutes(5)), M15(Duration.ofMinutes(15)), H1(Duration.ofHours(1)),
 }
 
-/** Volume is deliberately absent: the public ticker supplies no traded volume. */
+/** No volume: a quote stream contains no observation of traded volume. */
 data class Candle(
     val pair: CurrencyPair,
     val source: QuoteSource,
+    val sessionId: String,
     val timeframe: Timeframe,
     val start: Instant,
     val basis: PriceBasis,
@@ -181,24 +245,31 @@ data class Candle(
     val high: BigDecimal,
     val low: BigDecimal,
     val close: BigDecimal,
-    val isFinal: Boolean,
+    val finalization: CandleFinalization,
 ) {
     init {
+        require(sessionId.isNotBlank())
         require(open.signum() > 0 && high.signum() > 0 && low.signum() > 0 && close.signum() > 0)
-        require(start.nano == 0 && Math.floorMod(start.epochSecond, timeframe.duration.seconds) == 0L) {
-            "Candle start must align to its UTC timeframe boundary"
-        }
+        require(start.nano == 0 && Math.floorMod(start.epochSecond, timeframe.duration.seconds) == 0L)
         require(high >= open && high >= close && high >= low)
         require(low <= open && low <= close && low <= high)
     }
-
+    val isFinal: Boolean get() = finalization != CandleFinalization.OPEN
     val endExclusive: Instant get() = start.plus(timeframe.duration)
 }
 
+enum class CandleFinalization { OPEN, WATERMARK, SESSION_INTERRUPTED }
+
 sealed interface CandleUpdate {
     data class Changed(val candle: Candle) : CandleUpdate
-    data class MissingPeriod(val fromInclusive: Instant, val toExclusive: Instant) : CandleUpdate
+    data class MissingPeriod(val fromInclusive: Instant, val toExclusive: Instant, val cause: MissingPeriodCause = MissingPeriodCause.NO_QUOTES) : CandleUpdate
+    data class Unavailable(val at: Instant, val reason: UnavailableReason) : CandleUpdate
     data class Rejected(val reason: CandleRejectReason) : CandleUpdate
 }
 
-enum class CandleRejectReason { WRONG_PAIR, WRONG_SOURCE, INVALID_FUTURE, DUPLICATE, OUT_OF_ORDER, MARKET_CLOSED, WINDOW_FINALIZED }
+enum class UnavailableReason { MARKET_CLOSED, DISCONNECTED, DATA_GAP, RECONNECT }
+enum class MissingPeriodCause { NO_QUOTES, MARKET_CLOSED, DISCONNECTED, SOURCE_GAP, RECONNECT }
+enum class CandleRejectReason {
+    WRONG_PAIR, WRONG_SOURCE, INVALID_FUTURE, UNKNOWN_TIME, DUPLICATE, OUT_OF_ORDER,
+    MARKET_CLOSED, WINDOW_FINALIZED, WATERMARK_REVERSED, SESSION_NOT_STARTED,
+}
