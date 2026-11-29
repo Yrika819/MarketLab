@@ -1,7 +1,7 @@
 # MarketLab Phase 0 — research and design
 
 **Research snapshot:** 2026-11-29  
-**Scope:** research, product/system design and a single-request, read-only public-data schema PoC. This document does not authorize Phase 1 or production feature implementation.
+**Scope:** research, product/system design and a single-request, read-only public-data schema PoC. Phase 1A common-core work is authorized separately; this document alone does not authorize live-feed integration or production feature implementation.
 
 ## 1. Decisions and boundaries
 
@@ -136,3 +136,82 @@ Phase 0 has no production service-level objective. Milestones for later phases s
 - [GMO Coin terms and disclosure index](https://coin.z.com/jp/corp/policy/terms/) — FX contract/pre-contract document links; no data redistribution license was located in the reviewed public pages.
 - [Android app architecture](https://developer.android.com/topic/architecture).
 - [Android background tasks](https://developer.android.com/develop/background-work/background-tasks), [services](https://developer.android.com/develop/background-work/services), [foreground service launch rules](https://developer.android.com/develop/background-work/services/fgs/launch).
+
+## 12. P0-R1 formal common market-data contract
+
+This is the MarketLab provider-independent contract. Provider adapters translate external data into it; no GMO field name or endpoint belongs in the common domain module.
+
+### 12.1 Identity, pair and prices
+
+- `QuoteSource` is an explicit identity (`Synthetic(seed, scenarioId)` or a named public provider adapter). Source identity is mandatory on quotes, candles and diagnostics. Synthetic data must always be labeled synthetic and must not masquerade as broker data.
+- `CurrencyPair` is an immutable base/quote pair of three-letter uppercase ISO 4217 currency codes. Parsing validates exactly two recognized codes and rejects equal base/quote currencies. Supported pairs are an explicit catalog; arbitrary strings cannot silently create an instrument. Pair metadata supplies the permitted price tick/scale for a source; precision is not inferred by converting through `Double`.
+- Bid and ask use `BigDecimal`, parsed directly from source decimal text. Both must be positive, finite by construction, and aligned to the source/pair tick. A quote with `bid > ask` is invalid and rejected. `bid == ask` is permitted only if the source provides it; synthetic scenarios may deliberately emit zero spread and label it.
+- Common types do not encode GMO order sizes, account leverage or broker margin rules. Those are provider/product facts and are not part of the generic quote contract.
+
+### 12.2 Time, freshness and availability
+
+- `MarketQuote.marketTime` is the source's event/quote time as UTC `Instant`; `receivedAt` is the local wall-clock UTC instant at receipt. An internal monotonic elapsed-time value is used for age measurement so device clock adjustments do not make an old quote fresh. Never substitute receive time for a missing source time.
+- A source time later than receive time is `INVALID_FUTURE` and is never executable. A missing, unparseable or out-of-range time is invalid. Equal market and receive instants are allowed.
+- Default freshness policy for the initial synthetic/adapter contract: age `0..5s` is `FRESH`; age `>5..30s` is `STALE`; age `>30s` is `UNAVAILABLE`. These are MarketLab policy defaults, not GMO guarantees. A future provider can supply a different explicitly versioned policy, but cannot weaken the no-old/no-future execution gate.
+- `MarketStatus` (`OPEN`, `CLOSED`, `UNKNOWN`) is independent from `ConnectionState`. A closed market can still have an open transport and a last quote; it cannot produce an executable quote. `ConnectionState` distinguishes `STOPPED`, `CONNECTING`, `CONNECTED_NO_DATA`, `CONNECTED`, and `DISCONNECTED`.
+- Quote unavailability reasons are explicit: `NO_DATA`, `STALE`, `MARKET_CLOSED`, `DISCONNECTED`, `INVALID`, or `GAP`. UI may show the last quote as historical context only with its age/status; execution consumers receive no eligible quote.
+
+### 12.3 Sequence, gaps and reconnection
+
+- Every source event is validated before publication. Deduplicate by `(source, pair, marketTime, bid, ask)`; exact duplicates are ignored and counted. For a source/pair, a strictly older market time is out-of-order and rejected. Equal-time but changed prices are accepted only if the provider contract defines that behavior; otherwise reject as ambiguous. The synthetic provider has deterministic sequence numbers to exercise duplicates and reversals.
+- A missing expected update creates a gap. The stream emits a gap/availability state; consumers do not interpolate prices or candles. No eligible quote exists until a fresh valid update arrives after the gap.
+- State flow: `STOPPED → CONNECTING → CONNECTED_NO_DATA → CONNECTED`; `CONNECTED` can publish `FRESH`, then degrade to `STALE` and `UNAVAILABLE` as age crosses policy thresholds. Transport loss moves to `DISCONNECTED` while preserving the previous quote only as stale context. Reconnection returns to `CONNECTED_NO_DATA`; it must receive and validate a fresh quote before returning to `CONNECTED`/executable state. Stop from any state cancels the source and ends in `STOPPED`.
+- A future virtual order may fill only from a valid `FRESH`, `OPEN`, post-submission quote, received after order acceptance, with monotonic sequence/time and no gap. Old snapshots, future timestamps, missing quotes, disconnection, close state and invalid values all block new fills. Price selection is ask for buy and bid for sell. This policy does not claim an exact match to any FX provider's execution.
+
+### 12.4 Provider-specific facts versus common policy
+
+| Topic | GMO FX documented fact | MarketLab common policy |
+| --- | --- | --- |
+| REST access | Public base `https://forex-api.coin.z.com/public`; `GET /v1/ticker`; no auth; all symbols in response | Future adapter may only use the fixed allowlisted public GET endpoint; not part of Phase 1A |
+| Values | `ask`/`bid` are decimal strings; row has symbol, timestamp and OPEN/CLOSE status | Parse decimal exactly; carry market time and receive time separately; reject invalid/crossed prices |
+| WebSocket | Public stream endpoint exists; subscribe/unsubscribe limited to one request per second per IP; load controls can apply | No continuous connection in 1A; future rate-limit/backoff policy must obey current docs |
+| REST rate | Reviewed docs do not state a fixed public REST rate limit | Do not infer unlimited use; use low request rates and seek clarification before polling |
+| Personal use/display/cache/P&L | Reviewed official materials do not clearly grant these separate uses | Unconfirmed until written terms/confirmation; no real quotes in repo/log/artifact |
+| Redistribution | Reviewed materials do not establish third-party redistribution permission | Prohibited by project policy until rights verified |
+| Public source code | API schema and endpoint are publicly documented; no source-publication-specific restriction was located in reviewed docs | Original adapter/client code may be public without quote payloads, subject to repository license and future terms review |
+
+### 12.5 GMO usage-rights review and inquiry draft
+
+The official API guide confirms that Public API access does not require authentication and documents quote retrieval; this establishes endpoint access, not a license for every downstream use. The official FX API page says rate/account retrieval is free. The reviewed official FX terms/disclosures and API notices did not answer whether an individual may persist prices locally, display them on a device, use them in virtual P/L calculations, or redistribute them. Do not infer permission from a free endpoint or personal/non-commercial use. The November 2026 notice concerns agreement acceptance for API operation; its statement that Public API remains available is not a data license.
+
+| Use | Evidence found | Decision |
+| --- | --- | --- |
+| Individual direct Public API access | Unauthenticated Public API explicitly documented | Endpoint access is documented; usage remains subject to current terms and limits |
+| On-device display | No explicit permission or prohibition found in reviewed official material | Unconfirmed; do not enable with live data yet |
+| On-device historical price retention | No explicit permission or retention period found | Unconfirmed; do not persist live prices |
+| Use in virtual P/L calculation | No explicit permission found | Unconfirmed; do not base product simulation on live GMO prices yet |
+| Public WebSocket consumption | Endpoint and 1 subscribe/unsubscribe per second/IP limit documented | Technical access is documented; allowed purpose/retention remains unconfirmed |
+| Redistribution to other users | No express redistribution right found | Not allowed by MarketLab until written permission is recorded |
+| Public repository source | No special ban on publishing an independently written client was located; data rights are separate | Client code may be public; never publish price payloads or quote fixtures before rights clearance |
+
+**Draft inquiry to GMO Coin (not sent):**
+
+> GMO Coin FX Public APIについて、個人が認証不要のPublic APIから取得したレートを、個人のAndroid端末上で表示し、端末内だけに保存し、実注文を行わない仮想FXの損益計算に使用することは可能でしょうか。データの保存期間、キャッシュ、スクリーンショット、アプリの公開配布、第三者への再配信、およびPublic WebSocketの継続受信について、許可される範囲と適用される利用条件をご教示ください。ソースコードを公開リポジトリで公開することと、実レート値を公開・再配信することは分けて確認したいです。
+
+外部問い合わせはOwner承認前に送信しません。許諾回答を受けた場合は、対象用途・期間・地域・配信形態・表示帰属・保存条件を記録し、該当する用途だけを有効化します。
+
+## 13. Updated development roadmap
+
+| Phase | Scope | Deliverable | Gate |
+| --- | --- | --- | --- |
+| 0-R1 | Complete common quote contract, data-rights decision table and staged roadmap | Updated design and unsent inquiry draft | Phase 0 is integrated; usage rights remain an explicit open item |
+| 1A | Provider-independent market-data types, read-only Flow contract, deterministic synthetic source, OHLC generation and anomaly state handling | JVM core, tests, Cloud verification, CI and Draft PR | `MARKETLAB_PHASE_1A_COMPLETE`; Owner separately decides whether to merge |
+| 1B | GMO read-only public feed integration, persisted/live quote display and live-price virtual simulation | Not in 1A | Separate Owner approval and data-use rights confirmation required first |
+| 2 | Virtual order/fill ledger using only the approved quote contract; educational and replay validation | Separate scope proposal | Owner approval after 1A and any 1B decision |
+| 3 | Android lifecycle, battery, accessibility and operational readiness for the approved experience | Validation plan and evidence | Owner approval; no 24/7 service guarantee without evidence |
+| 4 | Virtual-only release decision | Release candidate and disclosures | Separate explicit Owner approval; real-money paths remain permanently prohibited |
+
+Phase 1A is independent of the GMO usage-rights decision: synthetic market data can exercise the common types, state transitions, freshness rules and candles without contact to a live feed. Phase 1B remains blocked until both a separate implementation decision and acceptable written terms exist. No fee-based source, cloud product or service is proposed.
+
+## 14. Phase 0 residual issues
+
+- GMO terms do not conclusively answer local display, storage, virtual P/L use or redistribution. The inquiry draft above is pending Owner decision and has not been sent.
+- Public REST rate limits were not specified in the reviewed reference; do not treat that as unlimited access.
+- Broker rules and API constraints can change. If Phase 1B is considered later, re-check the official API guide, product rules and terms at that time.
+- The proposed simulator is intentionally simplified: one quote/all-or-nothing virtual fills, no broker queue/liquidity model, explicit slippage scenarios, and adverse handling of ambiguous candles. It is not a guarantee of actual FX execution.
+- Phase 1B, Phase 2, always-on monitoring, live-price retention and production UI remain separate decisions.
