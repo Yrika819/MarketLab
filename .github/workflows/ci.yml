@@ -1,0 +1,145 @@
+name: CI
+on:
+  pull_request:
+  push:
+  workflow_dispatch:
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+env:
+  ANDROID_HOME: /usr/local/lib/android/sdk
+  ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
+        with: { distribution: temurin, java-version: '17' }
+      - uses: gradle/actions/setup-gradle@0b6dd653ba04f4f93bf581ec31e66cbd7dcb644d
+      - name: Verify or install required Android SDK packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" || { echo 'Runner sdkmanager missing'; exit 1; }
+          sdkmanager_bin="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          missing=()
+          for package in 'platform-tools' 'platforms;android-36' 'build-tools;36.0.0'; do
+            case "$package" in
+              platform-tools) test -d "$ANDROID_HOME/platform-tools" || missing+=("$package") ;;
+              platforms\;*) test -d "$ANDROID_HOME/platforms/${package#platforms;}" || missing+=("$package") ;;
+              build-tools\;*) test -d "$ANDROID_HOME/build-tools/${package#build-tools;}" || missing+=("$package") ;;
+            esac
+          done
+          if ((${#missing[@]})); then yes | "$sdkmanager_bin" --sdk_root="$ANDROID_HOME" "${missing[@]}"; fi
+          test -d "$ANDROID_HOME/platforms/android-36"
+          test -d "$ANDROID_HOME/build-tools/36.0.0"
+      - run: chmod +x gradlew
+      - run: ./gradlew --version
+      - run: ./gradlew :app:assembleDebug
+      - name: Verify and record APK
+        run: |
+          set -euo pipefail
+          apk=app/build/outputs/apk/debug/app-debug.apk
+          test -s "$apk"
+          stat -c 'APK size: %s bytes' "$apk"
+          sha256sum "$apk" | tee app/build/outputs/apk/debug/SHA256SUMS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with: { name: debug-apk, path: app/build/outputs/apk/debug/*, if-no-files-found: error, retention-days: 7 }
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
+        with: { distribution: temurin, java-version: '17' }
+      - uses: gradle/actions/setup-gradle@0b6dd653ba04f4f93bf581ec31e66cbd7dcb644d
+      - name: Verify or install required Android SDK packages
+        run: |
+          set -euo pipefail
+          sdkmanager_bin="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          test -x "$sdkmanager_bin"
+          test -d "$ANDROID_HOME/platforms/android-36" || yes | "$sdkmanager_bin" --sdk_root="$ANDROID_HOME" 'platforms;android-36'
+          test -d "$ANDROID_HOME/build-tools/36.0.0" || yes | "$sdkmanager_bin" --sdk_root="$ANDROID_HOME" 'build-tools;36.0.0'
+      - run: chmod +x gradlew
+      - run: ./gradlew :app:lintDebug
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with: { name: android-lint-report, path: app/build/reports/lint-results-debug.html, if-no-files-found: error, retention-days: 7 }
+  unit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
+        with: { distribution: temurin, java-version: '17' }
+      - uses: gradle/actions/setup-gradle@0b6dd653ba04f4f93bf581ec31e66cbd7dcb644d
+      - run: |
+          set -euo pipefail
+          test -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          test -d "$ANDROID_HOME/platforms/android-36" || yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$ANDROID_HOME" 'platforms;android-36'
+          test -d "$ANDROID_HOME/build-tools/36.0.0" || yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$ANDROID_HOME" 'build-tools;36.0.0'
+      - run: chmod +x gradlew
+      - run: ./gradlew :core:test :app:testDebugUnitTest
+      - name: Require executed, passing JVM test cases
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import glob, xml.etree.ElementTree as ET
+          paths=glob.glob('**/build/test-results/**/*.xml', recursive=True)
+          suites=[ET.parse(p).getroot() for p in paths]
+          tests=sum(int(s.attrib.get('tests', 0)) for s in suites)
+          failures=sum(int(s.attrib.get('failures', 0))+int(s.attrib.get('errors', 0)) for s in suites)
+          skipped=sum(int(s.attrib.get('skipped', 0)) for s in suites)
+          print(f'tests={tests} failures={failures} skipped={skipped}')
+          if tests < 1 or failures or tests == skipped: raise SystemExit('No passing tests or test failures detected')
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with: { name: unit-test-results, path: '**/build/test-results/**/*.xml', if-no-files-found: error, retention-days: 3 }
+  security:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Check safety policy and CI integrity
+        shell: bash
+        run: |
+          set -euo pipefail
+          policy=docs/security/PAPER_TRADING_ONLY.md
+          test -s "$policy"
+          for id in SAF-001 SAF-002 SAF-003 SAF-004 SAF-005 SAF-006 SAF-007 SAF-008 SAF-009 SAF-010; do grep -q "$id" "$policy" || { echo "Missing $id"; exit 1; }; done
+          python3 - <<'PY'
+          import pathlib, re, sys
+          pattern=re.compile(r'broker(password|token)|bank(password|token)|real.?money.?order|live.?trade.?api|withdraw(al)?|deposit|payment|wire.?transfer', re.I)
+          found=[]
+          for root in (pathlib.Path('app'), pathlib.Path('core')):
+              for path in root.rglob('*'):
+                  if path.is_file():
+                      try: lines=path.read_text(errors='strict').splitlines()
+                      except (OSError, UnicodeError) as exc: print(f'Cannot inspect {path}: {exc}'); sys.exit(2)
+                      found.extend(f'{path}:{n}:{line}' for n,line in enumerate(lines,1) if pattern.search(line))
+          if found: print('\n'.join(found)); sys.exit(1)
+          print('Forbidden integration scan completed with no matches')
+          PY
+          python3 - <<'PY'
+          import pathlib, re, sys
+          files=list(pathlib.Path('.github/workflows').glob('*.yml'))+list(pathlib.Path('.github/workflows').glob('*.yaml'))
+          failed=False
+          for path in files:
+              for number,line in enumerate(path.read_text().splitlines(),1):
+                  if re.match(r'^\s*pull_request_target\s*:', line):
+                      print(f'{path}:{number}: unsafe pull_request_target trigger'); failed=True
+                  if re.match(r'^\s*permissions\s*:\s*write-all\s*$', line) or re.match(r'^\s*contents\s*:\s*write\s*$', line):
+                      print(f'{path}:{number}: excessive write permission'); failed=True
+                  match=re.match(r'^\s*-\s*uses:\s*\S+@([^\s#]+)', line)
+                  if match and not re.fullmatch(r'[0-9a-fA-F]{40}', match.group(1)):
+                      print(f'{path}:{number}: action ref is not a full commit SHA'); failed=True
+          if failed: sys.exit(1)
+          print(f'Validated safety structure and pinned actions in {len(files)} workflow files')
+          PY
