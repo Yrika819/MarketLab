@@ -278,10 +278,12 @@ class VirtualLedgerProcessRecoveryInstrumentedTest {
         if (recoveryId != null) evidence.put("recoveryId", recoveryId)
         if (recoveryGeneration != null) evidence.put("recoveryGeneration", recoveryGeneration)
         val evidenceFile = File(targetContext.filesDir, evidenceName(stage))
-        targetContext.openFileOutput(evidenceFile.name, Context.MODE_PRIVATE).use { output ->
+        val pendingFile = File(targetContext.filesDir, "${evidenceFile.name}.tmp")
+        targetContext.openFileOutput(pendingFile.name, Context.MODE_PRIVATE).use { output ->
             output.write(evidence.toString().toByteArray(Charsets.UTF_8))
             output.fd.sync()
         }
+        check(pendingFile.renameTo(evidenceFile)) { "cannot publish complete Formal marker for stage=$stage" }
     }
 
     private fun lotsJson(snapshot: com.yrika819.marketlab.core.virtualledger.LedgerSnapshot) = JSONArray().apply {
