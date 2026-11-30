@@ -68,10 +68,17 @@ def classify_marker_probe(adb_state: str, command_status: int, stderr: str) -> s
         return "adb_communication_failure"
     if command_status == 124:
         return "marker_query_timeout"
-    if command_status != 0 and any(token in stderr.lower() for token in ("no such file", "not found")):
+    output = stderr.lower()
+    if any(token in output for token in ("permission denied", "operation not permitted")):
+        return "marker_query_failure"
+    # `adb exec-out` may return success when the remote `run-as cat` failed.
+    # Treat its remote error text and an empty response as a not-yet-published marker.
+    if any(token in output for token in ("no such file", "not found")):
         return "marker_missing"
     if command_status != 0:
         return "marker_query_failure"
+    if not output.strip():
+        return "marker_missing"
     return "marker_available"
 
 

@@ -57,11 +57,14 @@ class FormalEvidenceTests(unittest.TestCase):
 
     def test_probe_failures_are_classified_without_confusing_missing_marker_and_adb(self):
         self.assertEqual("marker_missing", evidence.classify_marker_probe("device", 1, "No such file or directory"))
+        self.assertEqual("marker_missing", evidence.classify_marker_probe("device", 0, "cat: No such file or directory"))
+        self.assertEqual("marker_missing", evidence.classify_marker_probe("device", 0, ""))
         self.assertEqual("marker_query_failure", evidence.classify_marker_probe("device", 1, "run-as permission denied"))
+        self.assertEqual("marker_query_failure", evidence.classify_marker_probe("device", 0, "Permission denied"))
         self.assertEqual("marker_query_timeout", evidence.classify_marker_probe("device", 124, ""))
         self.assertEqual("emulator_offline", evidence.classify_marker_probe("offline", 1, "device offline"))
         self.assertEqual("adb_communication_failure", evidence.classify_marker_probe("", 1, "cannot connect to daemon"))
-        self.assertEqual("marker_available", evidence.classify_marker_probe("device", 0, ""))
+        self.assertEqual("marker_available", evidence.classify_marker_probe("device", 0, '{"testRunId":"current"}'))
 
     def test_stage_log_binds_identity_and_rejects_duplicates(self):
         with tempfile.TemporaryDirectory() as directory:
