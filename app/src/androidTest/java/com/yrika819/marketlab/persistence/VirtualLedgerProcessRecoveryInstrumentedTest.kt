@@ -90,8 +90,11 @@ class VirtualLedgerProcessRecoveryInstrumentedTest {
             if (boundary == LedgerCommitBoundary.AFTER_TRANSACTION_COMMIT) {
                 val snapshot = RoomLedgerSnapshotCommitter(database).load("interrupted-recovery-account")!!
                 if (snapshot.inputJournal.last().payload is com.yrika819.marketlab.core.virtualledger.LedgerInputPayload.RecoveryStarted) {
-                    android.util.Log.i("MarketLabRecovery", "MARKETLAB_RECOVERY_START_COMMITTED pid=$pid")
-                    while (true) Thread.sleep(10_000)
+                    android.util.Log.i("MarketLabRecovery", "MARKETLAB_RECOVERY_START_COMMITTED pid=$pid; terminating target process")
+                    // Kill the target after SQLite commit but before VirtualLedger publishes the
+                    // candidate in memory. Blocking here can trigger an Android ANR and obscure
+                    // the intended durable-commit/process-death boundary.
+                    android.os.Process.killProcess(pid)
                 }
             }
         }
