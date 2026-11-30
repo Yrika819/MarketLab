@@ -206,7 +206,8 @@ class VirtualLedgerProcessRecoveryInstrumentedTest {
         apply(MarketDataEvent.QuoteReceived(quote), quoteTime)
         val acceptAt = quoteTime.plusSeconds(1)
         elapsed += 1_000_000_000L
-        assertTrue(ledger.acceptOrder(open("post-restart-open", "1", PositionSide.LONG), acceptAt, elapsed, acceptAt) is LedgerResult.Accepted)
+        val accepted = ledger.acceptOrder(open("post-restart-open", "1", PositionSide.LONG), acceptAt, elapsed, acceptAt)
+        assertTrue("post-restart synthetic order was not accepted: $accepted", accepted is LedgerResult.Accepted)
         elapsed += 1_000_000_000L
         val fillTime = acceptAt.plusSeconds(1)
         val fillQuote = MarketQuote.create(pair, BigDecimal("150.003"), BigDecimal("150.005"), fillTime, fillTime, elapsed, source,

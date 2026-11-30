@@ -186,6 +186,10 @@ class VirtualLedger(
 
         if (startsSession) {
             quoteSequenceGuard.beginSession(source, pair, sessionId)
+            // A session can also switch its source identity (for example, a fresh synthetic
+            // replay seed after process recovery). Preserve the ledger's prior-feed gap even
+            // when the sequence guard has no state under the new source key.
+            if (oldFeed.sessionId != null) quoteSequenceGuard.markGap(source, pair, sessionId)
             nextFeed = Feed(
                 source = source,
                 sessionId = sessionId,

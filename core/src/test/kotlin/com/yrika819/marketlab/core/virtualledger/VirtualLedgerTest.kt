@@ -397,6 +397,48 @@ class VirtualLedgerTest {
     }
 
     @Test
+    fun sourceIdentityChangeRequiresGapRecoveryQuoteBeforeOrdersResume() {
+        val h = Harness()
+        h.connection(ConnectionState.DISCONNECTED)
+        val source = QuoteSource.Synthetic("new-process-replay", 99L)
+        var time = h.marketTime.plusSeconds(1)
+        var elapsed = h.currentElapsed() + 1_000_000_000L
+        var ordinal = 0L
+        fun event(value: MarketDataEvent) {
+            val result = h.ledger.onMarketEvent(value, time, elapsed, time)
+            assertTrue("new-source event rejected: $result", result is MarketEventResult.Applied)
+            time = time.plusSeconds(1)
+            elapsed += 1_000_000_000L
+            ordinal++
+        }
+        event(MarketDataEvent.ConnectionChanged(ConnectionState.CONNECTING, source, h.pair, "new-session", ordinal, time, elapsed))
+        event(MarketDataEvent.ConnectionChanged(ConnectionState.CONNECTED_NO_DATA, source, h.pair, "new-session", ordinal, time, elapsed))
+        event(MarketDataEvent.MarketStatusChanged(MarketStatus.OPEN, source, h.pair, "new-session", ordinal, time, elapsed))
+        event(MarketDataEvent.ConnectionChanged(ConnectionState.CONNECTED, source, h.pair, "new-session", ordinal, time, elapsed))
+
+        fun quote(sequence: Long, bid: String, ask: String): MarketEventResult {
+            val quote = MarketQuote.create(
+                pair = h.pair, bid = bd(bid), ask = bd(ask), marketTime = time,
+                generatedAt = time, receivedAt = time, receivedElapsedNanos = elapsed,
+                source = source, sequence = sequence, sessionId = "new-session", eventOrdinal = ordinal,
+                marketStatus = MarketStatus.OPEN, priceIncrement = bd("0.001"),
+            )
+            val result = h.ledger.onMarketEvent(MarketDataEvent.QuoteReceived(quote), time, elapsed, time)
+            time = time.plusSeconds(1)
+            elapsed += 1_000_000_000L
+            ordinal++
+            return result
+        }
+
+        assertTrue(quote(1, "150.001", "150.003") is MarketEventResult.Applied)
+        assertTrue("first fresh quote after source switch should clear the gap", h.ledger.acceptOrder(
+            open("after-source-switch", "1", PositionSide.LONG), time, elapsed, time,
+        ) is LedgerResult.Accepted)
+        assertTrue(quote(2, "150.002", "150.004") is MarketEventResult.Applied)
+        assertEquals(listOf("after-source-switch"), (quote(3, "150.003", "150.005") as MarketEventResult.Applied).filledOrderIds)
+    }
+
+    @Test
     fun closeCannotOverdrawLotsAndMultipleOrdersCommitIndependently() {
         val h = Harness()
         assertTrue(h.accept(open("position", "500", PositionSide.LONG)) is LedgerResult.Accepted)
