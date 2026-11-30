@@ -42,6 +42,63 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class VirtualLedgerPersistenceInstrumentedTest {
     @Test
+    fun osFilePermissionsDenyWritesAndPreserveSyntheticLedger() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val dir = java.io.File(context.filesDir, "permission-test-${System.nanoTime()}")
+        assertTrue(dir.mkdir())
+        val file = java.io.File(dir, "isolated.db")
+        fun openDb() = Room.databaseBuilder(context, VirtualLedgerDatabase::class.java, file.absolutePath)
+            .setJournalMode(RoomDatabase.JournalMode.TRUNCATE).allowMainThreadQueries().build()
+        var db: VirtualLedgerDatabase? = null
+        var originalMode = -1
+        try {
+            db = openDb()
+            val store = RoomLedgerSnapshotCommitter(db)
+            val pair = CurrencyPair.of("EUR", "JPY")
+            val ledger = VirtualLedger("permission-account", VirtualInstrument(pair, BigDecimal("0.001")), BigDecimal("75000"), snapshotCommitter = store)
+            val feed = MatrixSyntheticFeed(ledger, pair, "permission-session")
+            feed.connectAndQuote("150.000", "150.002")
+            assertTrue(feed.accept(openOrder("permission-open", "1000", PositionSide.LONG)) is LedgerResult.Accepted)
+            feed.publishQuote("150.003", "150.005")
+            val before = ledger.snapshot()
+            db.close()
+            db = null
+            originalMode = android.system.Os.stat(file.absolutePath).st_mode and 0x1ff
+            val directoryMode = android.system.Os.stat(dir.absolutePath).st_mode and 0x1ff
+            android.system.Os.chmod(file.absolutePath, originalMode and 0x16d)
+            val restrictedMode = android.system.Os.stat(file.absolutePath).st_mode and 0x1ff
+            assertEquals(0, restrictedMode and 0x92)
+            val denied = assertThrows(android.system.ErrnoException::class.java) {
+                android.system.Os.open(file.absolutePath, android.system.OsConstants.O_WRONLY, 0).also { android.system.Os.close(it) }
+            }
+            assertEquals(android.system.OsConstants.EACCES, denied.errno)
+            android.util.Log.i("MarketLabOsPermission", "OS_DENIED api=${android.os.Build.VERSION.SDK_INT} uid=${android.os.Process.myUid()} dirMode=$directoryMode beforeMode=$originalMode restrictedMode=$restrictedMode operation=O_WRONLY errno=${denied.errno} revision=${before.commitRevision} sequence=${before.inputJournal.last().sequence} cash=${before.cashBalanceJpy} lots=${before.lots}")
+            val roomAttempt = runCatching {
+                db = openDb()
+                val reopened = RoomLedgerSnapshotCommitter(db!!)
+                val restored = reopened.restoreLedger("permission-account")
+                check(restored != null && !restored.snapshot().halted) { "Room recovery could not write under restricted permissions" }
+            }
+            android.util.Log.i("MarketLabOsPermission", "ROOM_ATTEMPT result=${roomAttempt.exceptionOrNull()?.let { it.javaClass.name + ": " + it.message } ?: "unexpectedly writable"}")
+            db?.close()
+            db = null
+            android.system.Os.chmod(file.absolutePath, originalMode)
+            assertEquals(originalMode, android.system.Os.stat(file.absolutePath).st_mode and 0x1ff)
+            db = openDb()
+            val after = RoomLedgerSnapshotCommitter(db!!).load("permission-account")!!
+            assertEquals(before, after)
+            assertTrue(VirtualLedger.replay(after).valid)
+            val restored = RoomLedgerSnapshotCommitter(db!!).restoreLedger("permission-account")!!
+            assertTrue(restored.audit().valid)
+            android.util.Log.i("MarketLabOsPermission", "RESTORED mode=$originalMode revision=${after.commitRevision} sequence=${after.inputJournal.last().sequence} cash=${after.cashBalanceJpy} lots=${after.lots} replay=true audit=true")
+        } finally {
+            db?.close()
+            if (originalMode >= 0 && file.exists()) android.system.Os.chmod(file.absolutePath, originalMode)
+            dir.listFiles()?.forEach { it.delete() }
+            dir.delete()
+        }
+    }
+    @Test
     fun operationSpecificSqliteCommitBoundariesAreAtomicAndIdempotent() {
         val cases = listOf("order-acceptance", "market-limit-stop-fill", "fifo-partial-close", "cancel", "expire", "expire-fill-race")
         for (case in cases) {

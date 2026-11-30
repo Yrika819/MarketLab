@@ -29,6 +29,7 @@ REQUIRED_CONNECTED_METHODS = {
     "recoveryCancellationResumesAfterEverySqliteCommitBoundary",
     "isolatedMaxPageCountProducesSqliteFullForAccountCreationAndUpdate",
     "readOnlySqliteConnectionRejectsLedgerCommitWithoutMemoryOrDurableAdvance",
+    "osFilePermissionsDenyWritesAndPreserveSyntheticLedger",
     "unsupportedLedgerMetadataAndFutureRoomVersionFailClosedWithoutReset",
     "sqliteCheckpointAndJournalCorruptionNeverBecomesMissingOrFreshAccount",
 }
