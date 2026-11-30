@@ -8,7 +8,8 @@
 - Existing-account updates carry the expected revision, increment it monotonically, verify it inside the Room transaction, and use a SQL compare-and-swap update. This protects even when independent Room instances hold stale snapshots. A stale writer is rejected without applying its candidate state; the in-memory ledger halts at its last revision.
 - Commit results distinguish committed, not committed, revision conflict, and unknown outcome. After a transaction exception, the adapter probes durable revision/snapshot to distinguish committed-with-lost-response from uncommitted failure where the DB remains readable. Probe failure yields `OutcomeUnknown` and requires reload/audit.
 - `loadResult()` distinguishes `NotFound`, `Corrupt`, and `Unavailable`; restore remains feed-stopped and does not reuse old prices. New schema-v1 revision column is in this unmerged Draft schema; it is not a migration of a released database. No destructive migration fallback exists.
-- Added Android instrumentation for stale writers across two Room instances, duplicate account creation, preserved halted state, and missing-versus-corrupt account classification. It compiled locally; target-head Formal execution is pending.
+- Account creation also rejects orphan journal rows when the checkpoint is missing, preventing corrupt account data from being silently initialized as a new account.
+- Added Android instrumentation for stale writers across two Room instances, duplicate account creation, preserved halted state, missing-versus-corrupt account classification, and rejecting creation over an orphan journal. It compiled locally; target-head Formal execution is pending.
 
 P-R1 remains PARTIAL until API 26/36 execute the new Room concurrency/corruption instrumentation and the response-loss resolution path has a direct fault-injection test. JVM tests verify failed commit fail-closed behavior but are not SQLite transaction-boundary proof.
 
@@ -34,7 +35,7 @@ The exported Room schema now contains the revision column and load detects schem
 
 ## Local Cloud evidence
 
-On this source tree, `source scripts/codex-cloud-env.sh && ./gradlew --offline --no-daemon --no-parallel clean :app:assembleDebug :app:lintDebug :app:testDebugUnitTest :app:compileDebugAndroidTestKotlin :core:test` passed. JVM: 90 tests, 0 failures, 0 errors, 0 skipped. Android app unit tests: `NO-SOURCE`; persistence Instrumentation compiled but was not run locally. Lint reported 0 errors and one `MissingApplicationIcon` warning. Debug APK: 11,761,460 bytes; SHA-256 `f605acb64552675190f61ca6e69e03e3843df3b3971c0476ae2a57647f6c2b9d`.
+On this source tree, `source scripts/codex-cloud-env.sh && ./gradlew --offline --no-daemon --no-parallel clean :app:assembleDebug :app:lintDebug :app:testDebugUnitTest :app:compileDebugAndroidTestKotlin :core:test` passed. JVM: 90 tests, 0 failures, 0 errors, 0 skipped. Android app unit tests: `NO-SOURCE`; persistence Instrumentation compiled but was not run locally. Lint reported 0 errors and one `MissingApplicationIcon` warning. Debug APK: 11,761,460 bytes; SHA-256 `699208b27dcf4a67d1d2bdc3f4bbb37ad8ed5327299331728e0ee946d44d1fa6`.
 
 ## Remaining acceptance gaps
 

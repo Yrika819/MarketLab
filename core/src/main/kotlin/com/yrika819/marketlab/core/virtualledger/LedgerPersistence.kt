@@ -11,6 +11,7 @@ sealed interface LedgerCommitOutcome {
     data class NotCommitted(val reason: String) : LedgerCommitOutcome
     data class Conflict(val expectedRevision: Long?, val actualRevision: Long?) : LedgerCommitOutcome
     data class OutcomeUnknown(val reason: String) : LedgerCommitOutcome
+    data class CorruptAccount(val reason: String) : LedgerCommitOutcome
 }
 
 class LedgerAccountCreationException(val outcome: LedgerCommitOutcome) :

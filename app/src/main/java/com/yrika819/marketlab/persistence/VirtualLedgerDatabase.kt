@@ -155,6 +155,9 @@ class RoomLedgerSnapshotCommitter(private val database: VirtualLedgerDatabase) :
                 val old = dao.checkpoint(snapshot.accountId)
                 if (expectedRevision == null) {
                     if (old != null) throw RevisionConflict("account already exists", actual = old.revision)
+                    if (dao.journal(snapshot.accountId).isNotEmpty() || dao.inputs(snapshot.accountId).isNotEmpty()) {
+                        throw CorruptAccountState("orphan journal rows exist without an account checkpoint")
+                    }
                     dao.insertCheckpoint(
                         LedgerCheckpointEntity(
                             accountId = snapshot.accountId,
@@ -228,6 +231,7 @@ class RoomLedgerSnapshotCommitter(private val database: VirtualLedgerDatabase) :
         attempted: LedgerSnapshot,
         failure: Exception,
     ): LedgerCommitOutcome {
+        if (failure is CorruptAccountState) return LedgerCommitOutcome.CorruptAccount(failure.message ?: "orphan account data")
         if (failure is RevisionConflict) return LedgerCommitOutcome.Conflict(expectedRevision, failure.actual)
         val current = try {
             database.runInTransaction(Callable { dao.checkpoint(attempted.accountId) })
@@ -254,6 +258,7 @@ class RoomLedgerSnapshotCommitter(private val database: VirtualLedgerDatabase) :
     }
 
     private class RevisionConflict(message: String, val actual: Long?) : IllegalStateException(message)
+    private class CorruptAccountState(message: String) : IllegalStateException(message)
 
     /** Missing accounts, corrupt state, and transient database failures have distinct results. */
     fun loadResult(accountId: String): LedgerAccountLoadResult = try {

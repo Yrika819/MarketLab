@@ -20,6 +20,7 @@ import java.time.Instant
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertThrows
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -127,6 +128,30 @@ class VirtualLedgerPersistenceInstrumentedTest {
                 "UPDATE ledger_checkpoint SET snapshotJson = 'not-json' WHERE accountId = 'cas-account'",
             )
             assertTrue(storeA.loadResult("cas-account") is LedgerAccountLoadResult.Corrupt)
+
+            dbA.ledgerDao().insertJournal(
+                listOf(
+                    LedgerJournalEntity(
+                        accountId = "orphan-account",
+                        sequence = 1,
+                        eventId = "orphan-event",
+                        schemaVersion = 1,
+                        policyVersion = "virtual-ledger-v1",
+                        payloadJson = "{}",
+                    ),
+                ),
+            )
+            assertTrue(storeB.loadResult("orphan-account") is LedgerAccountLoadResult.Corrupt)
+            val orphanCreation = assertThrows(LedgerAccountCreationException::class.java) {
+                VirtualLedger(
+                    "orphan-account",
+                    VirtualInstrument(CurrencyPair.of("USD", "JPY"), BigDecimal("0.001")),
+                    BigDecimal("100000"),
+                    snapshotCommitter = storeB,
+                )
+            }
+            assertTrue(orphanCreation.outcome is LedgerCommitOutcome.CorruptAccount)
+            assertNull(dbA.ledgerDao().checkpoint("orphan-account"))
         } finally {
             dbA.close()
             dbB.close()

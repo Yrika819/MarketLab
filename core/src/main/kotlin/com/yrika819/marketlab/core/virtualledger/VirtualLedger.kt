@@ -697,6 +697,7 @@ class VirtualLedger(
         is LedgerCommitOutcome.NotCommitted -> "durable commit did not commit: ${failure.reason}; ledger halted"
         is LedgerCommitOutcome.Conflict -> "durable commit revision conflict: expected ${failure.expectedRevision}, actual ${failure.actualRevision}; ledger halted"
         is LedgerCommitOutcome.OutcomeUnknown -> "durable commit outcome is unknown: ${failure.reason}; reload and audit before retry"
+        is LedgerCommitOutcome.CorruptAccount -> "persisted account data is corrupt: ${failure.reason}; refusing to initialize"
         is LedgerCommitOutcome.Committed, null -> "durable ledger commit failed; ledger halted"
     }
 
