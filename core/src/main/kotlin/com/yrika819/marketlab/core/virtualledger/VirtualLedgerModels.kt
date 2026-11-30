@@ -1,0 +1,235 @@
+package com.yrika819.marketlab.core.virtualledger
+
+import com.yrika819.marketlab.core.marketdata.CurrencyPair
+import com.yrika819.marketlab.core.marketdata.QuoteSource
+import java.math.BigDecimal
+import java.time.Instant
+
+/** Terms for a synthetic instrument. This core intentionally supports only JPY-quoted pairs. */
+data class VirtualInstrument(
+    val pair: CurrencyPair,
+    val priceIncrement: BigDecimal,
+    val settlementCurrency: String = "JPY",
+) {
+    init {
+        require(priceIncrement.signum() > 0)
+        require(settlementCurrency == "JPY") { "Phase 2A settles virtual accounts in JPY only" }
+    }
+}
+
+enum class PositionSide { LONG, SHORT }
+enum class OrderAction { OPEN, CLOSE }
+enum class OrderStatus { ACCEPTED, FILLED, CANCELLED, REJECTED }
+enum class ExecutionPriceSide { BID, ASK }
+
+data class VirtualOrder(
+    val orderId: String,
+    val pair: CurrencyPair,
+    val action: OrderAction,
+    val side: PositionSide,
+    val quantity: BigDecimal,
+) {
+    init {
+        require(orderId.isNotBlank())
+        require(quantity.signum() > 0)
+        require(quantity.stripTrailingZeros().scale() <= 0) { "Quantity must be a positive whole number of base units" }
+    }
+}
+
+/** Stable identity of one accepted synthetic quote event; values are normalized for identity keys. */
+data class SyntheticQuoteIdentity(
+    val scenarioId: String,
+    val seed: Long,
+    val pair: CurrencyPair,
+    val sessionId: String,
+    val eventOrdinal: Long,
+    val marketTime: Instant,
+    val generatedAt: Instant,
+    val receivedAt: Instant,
+    val receivedElapsedNanos: Long,
+    val bid: BigDecimal,
+    val ask: BigDecimal,
+    val priceIncrement: BigDecimal,
+) {
+    init {
+        require(scenarioId.isNotBlank() && sessionId.isNotBlank())
+        require(eventOrdinal >= 0 && receivedElapsedNanos >= 0)
+    }
+
+    val eventId: String
+        get() = "synthetic:${stable(scenarioId)}:$seed:${stable(pair.code)}:${stable(sessionId)}:$eventOrdinal"
+
+    companion object {
+        fun decimal(value: BigDecimal): String = value.stripTrailingZeros().toPlainString()
+        private fun stable(value: String) = "${value.length}#$value"
+    }
+}
+
+data class VirtualLot(
+    val lotId: String,
+    val orderId: String,
+    val fillId: String,
+    val pair: CurrencyPair,
+    val side: PositionSide,
+    val originalQuantity: BigDecimal,
+    val remainingQuantity: BigDecimal,
+    val entryPrice: BigDecimal,
+    val entryQuote: SyntheticQuoteIdentity,
+    val policyVersion: String,
+)
+
+data class AcceptedOrder(
+    val order: VirtualOrder,
+    val acceptedAt: Instant,
+    val acceptedElapsedNanos: Long,
+    /** Last market event observed in the same synchronized ledger operation as this acceptance. */
+    val acceptedAfterEventOrdinal: Long,
+    /** Monotone ledger-local acceptance order; never derived from the caller's ID. */
+    val acceptanceOrdinal: Long,
+    val sessionId: String,
+    val source: QuoteSource.Synthetic,
+    val status: OrderStatus,
+)
+
+sealed interface LedgerEntry {
+    val eventId: String
+    val orderId: String
+    val balanceBefore: BigDecimal
+    val balanceAfter: BigDecimal
+
+    data class OrderAccepted(
+        override val eventId: String,
+        override val orderId: String,
+        val action: OrderAction,
+        val side: PositionSide,
+        val pair: CurrencyPair,
+        val quantity: BigDecimal,
+        val acceptedAt: Instant,
+        val acceptedElapsedNanos: Long,
+        val acceptedAfterEventOrdinal: Long,
+        val acceptanceOrdinal: Long,
+        val sessionId: String,
+        val source: QuoteSource.Synthetic,
+        val policyVersion: String,
+        override val balanceBefore: BigDecimal,
+        override val balanceAfter: BigDecimal,
+    ) : LedgerEntry
+
+    data class OrderRejected(
+        override val eventId: String,
+        override val orderId: String,
+        val reason: String,
+        override val balanceBefore: BigDecimal,
+        override val balanceAfter: BigDecimal,
+    ) : LedgerEntry
+
+    data class OrderCancelled(
+        override val eventId: String,
+        override val orderId: String,
+        val reason: String,
+        val sourceEventId: String,
+        override val balanceBefore: BigDecimal,
+        override val balanceAfter: BigDecimal,
+    ) : LedgerEntry
+
+    data class Fill(
+        override val eventId: String,
+        override val orderId: String,
+        val fillId: String,
+        val action: OrderAction,
+        val side: PositionSide,
+        val quantity: BigDecimal,
+        val price: BigDecimal,
+        val priceSide: ExecutionPriceSide,
+        val quote: SyntheticQuoteIdentity,
+        val policyVersion: String,
+        override val balanceBefore: BigDecimal,
+        override val balanceAfter: BigDecimal,
+    ) : LedgerEntry
+
+    data class Allocation(
+        override val eventId: String,
+        override val orderId: String,
+        val fillId: String,
+        val lotId: String,
+        val quantity: BigDecimal,
+        val entryPrice: BigDecimal,
+        val exitPrice: BigDecimal,
+        /** Exact per-lot P/L before the one settlement-event rounding operation. */
+        val unroundedProfitLoss: BigDecimal,
+        val quote: SyntheticQuoteIdentity,
+        val policyVersion: String,
+        override val balanceBefore: BigDecimal,
+        override val balanceAfter: BigDecimal,
+    ) : LedgerEntry
+
+    data class Settlement(
+        override val eventId: String,
+        override val orderId: String,
+        val fillId: String,
+        val quote: SyntheticQuoteIdentity,
+        val currency: String,
+        val unroundedAmount: BigDecimal,
+        val roundedAmount: BigDecimal,
+        val roundingRuleVersion: String,
+        val policyVersion: String,
+        override val balanceBefore: BigDecimal,
+        override val balanceAfter: BigDecimal,
+    ) : LedgerEntry
+}
+
+data class LedgerSnapshot(
+    val accountId: String,
+    val initialCashJpy: BigDecimal,
+    val cashBalanceJpy: BigDecimal,
+    val lots: List<VirtualLot>,
+    val orders: List<AcceptedOrder>,
+    val entries: List<LedgerEntry>,
+    val halted: Boolean,
+)
+
+sealed interface LedgerResult {
+    data class Accepted(val order: AcceptedOrder, val idempotentReplay: Boolean = false) : LedgerResult
+    data class Filled(val orderId: String, val fillId: String, val quoteEventId: String) : LedgerResult
+    data class Rejected(val reason: String, val orderId: String? = null) : LedgerResult
+    data class Ignored(val reason: String) : LedgerResult
+    data class IntegrityFailure(val reason: String) : LedgerResult
+}
+
+sealed interface MarketEventResult {
+    data class Applied(val eventId: String, val filledOrderIds: List<String> = emptyList()) : MarketEventResult
+    data class Ignored(val reason: String) : MarketEventResult
+    data class Rejected(val reason: String) : MarketEventResult
+    data class IntegrityFailure(val reason: String) : MarketEventResult
+}
+
+sealed interface UnrealizedValuation {
+    data class Available(val amountJpy: BigDecimal, val quoteEventId: String) : UnrealizedValuation
+    data class Unavailable(val reason: String) : UnrealizedValuation
+}
+
+sealed interface AccountValuation {
+    data class Available(
+        val initialCashJpy: BigDecimal,
+        val balanceJpy: BigDecimal,
+        val realizedProfitLossJpy: BigDecimal,
+        val unrealizedProfitLossJpy: BigDecimal,
+        val netAssetJpy: BigDecimal,
+        val quoteEventId: String?,
+    ) : AccountValuation
+    data class Unavailable(
+        val initialCashJpy: BigDecimal,
+        val balanceJpy: BigDecimal,
+        val realizedProfitLossJpy: BigDecimal,
+        val reason: String,
+    ) : AccountValuation
+}
+
+data class LedgerAuditResult(
+    val valid: Boolean,
+    val errors: List<String>,
+    val reconstructedCashJpy: BigDecimal,
+    val reconstructedLots: List<VirtualLot>,
+    val reconstructedOrders: List<AcceptedOrder>,
+    val realizedProfitLossJpy: BigDecimal,
+)
