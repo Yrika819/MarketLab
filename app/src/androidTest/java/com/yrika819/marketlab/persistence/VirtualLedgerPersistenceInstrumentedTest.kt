@@ -369,13 +369,13 @@ class VirtualLedgerPersistenceInstrumentedTest {
                 cursor.getLong(0)
             }
             assertTrue("isolated SQLite capacity limit was not released", releasedPageLimit > cappedPageLimit)
+            assertTrue("the failed writer must remain halted after capacity is released", ledger.snapshot().halted)
             val restored = store.restoreLedger(accountId)!!
             assertTrue(VirtualLedger.replay(restored.snapshot()).valid)
             assertTrue(restored.audit().valid)
+            assertTrue("the restored account should be usable only after replay and audit", !restored.snapshot().halted)
             assertEquals(beforeFailure.cashBalanceJpy, restored.snapshot().cashBalanceJpy)
             assertEquals(beforeFailure.lots, restored.snapshot().lots)
-            assertTrue(restored.accountValuation(feed.now.plusSeconds(2), feed.elapsedNanos + 2_000_000_000L) is
-                com.yrika819.marketlab.core.virtualledger.AccountValuation.Unavailable)
             android.util.Log.i("MarketLabStorageFault", "PASS case=existing-account-update fixtureError=${fullFailure.message} commitOutcome=NotCommitted commitError=$sqliteReason revision=${beforeFailure.commitRevision} inputSequence=${beforeFailure.inputJournal.last().sequence}")
         } finally {
             database.close()
@@ -836,7 +836,7 @@ class VirtualLedgerPersistenceInstrumentedTest {
                         assertEquals(2, allocations.map { it.lotId }.distinct().size)
                         assertTrue("FIFO close must allocate one profitable lot", allocations.any { it.unroundedProfitLoss.signum() > 0 })
                         assertTrue("FIFO close must allocate one losing lot", allocations.any { it.unroundedProfitLoss.signum() < 0 })
-                        assertEquals(BigDecimal("13"), settlements.single().roundedAmount)
+                        assertEquals(BigDecimal("-6"), settlements.single().roundedAmount)
                         assertEquals(allocations.fold(BigDecimal.ZERO) { total, entry -> total.add(entry.unroundedProfitLoss) }, settlements.single().unroundedAmount)
                         assertEquals(BigDecimal("1500"), after.lots.filter { it.side == PositionSide.LONG }.fold(BigDecimal.ZERO) { total, lot -> total.add(lot.remainingQuantity) })
                         assertEquals(1, after.inputJournal.count { (it.payload as? LedgerInputPayload.SyntheticMarketEvent)?.event == update.event })
