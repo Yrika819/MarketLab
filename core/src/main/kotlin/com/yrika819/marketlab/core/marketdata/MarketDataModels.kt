@@ -1,11 +1,16 @@
+@file:UseSerializers(com.yrika819.marketlab.core.serialization.BigDecimalAsStringSerializer::class, com.yrika819.marketlab.core.serialization.InstantAsStringSerializer::class)
+
 package com.yrika819.marketlab.core.marketdata
 
 import java.math.BigDecimal
 import java.time.Duration
 import java.time.Instant
 import java.util.Currency
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.UseSerializers
 
 /** A validated ISO 4217 base/quote pair. */
+@Serializable
 data class CurrencyPair(val base: String, val quote: String) {
     val code: String get() = "$base/$quote"
 
@@ -27,27 +32,31 @@ data class CurrencyPair(val base: String, val quote: String) {
     }
 }
 
+@Serializable
 sealed interface QuoteSource {
+    @Serializable
     data class Synthetic(val scenarioId: String, val seed: Long) : QuoteSource {
         init { require(scenarioId.isNotBlank()) }
     }
+    @Serializable
     data class PublicProvider(val providerId: String) : QuoteSource {
         init { require(providerId.isNotBlank()) }
     }
 }
 
-enum class MarketStatus { OPEN, CLOSED, UNKNOWN }
-enum class ConnectionState { STOPPED, CONNECTING, CONNECTED_NO_DATA, CONNECTED, DISCONNECTED }
-enum class QuoteFreshness { FRESH, STALE, UNAVAILABLE, INVALID_FUTURE, CLOCK_REGRESSION }
-enum class QuoteAvailability { NO_DATA, AVAILABLE, STALE, MARKET_CLOSED, DISCONNECTED, DATA_UNAVAILABLE, INVALID }
-enum class GapReason { MISSING_UPDATE, RECONNECT, INVALID_SEQUENCE }
-enum class PriceBasis { BID, ASK, MID }
+@Serializable enum class MarketStatus { OPEN, CLOSED, UNKNOWN }
+@Serializable enum class ConnectionState { STOPPED, CONNECTING, CONNECTED_NO_DATA, CONNECTED, DISCONNECTED }
+@Serializable enum class QuoteFreshness { FRESH, STALE, UNAVAILABLE, INVALID_FUTURE, CLOCK_REGRESSION }
+@Serializable enum class QuoteAvailability { NO_DATA, AVAILABLE, STALE, MARKET_CLOSED, DISCONNECTED, DATA_UNAVAILABLE, INVALID }
+@Serializable enum class GapReason { MISSING_UPDATE, RECONNECT, INVALID_SEQUENCE }
+@Serializable enum class PriceBasis { BID, ASK, MID }
 
 /**
  * Source/exchange time, source generation time, local wall receipt time and local monotonic receipt
  * time are distinct. Missing source or generation time is representable for diagnostics, but is
  * never eligible for execution.
  */
+@Serializable
 data class MarketQuote(
     val pair: CurrencyPair,
     val bid: BigDecimal,
@@ -213,9 +222,13 @@ object QuoteAvailabilityEvaluator {
     }
 }
 
+@Serializable
 sealed interface MarketDataEvent {
+    @Serializable
     data class ConnectionChanged(val state: ConnectionState, val source: QuoteSource, val pair: CurrencyPair, val sessionId: String, val eventOrdinal: Long, val at: Instant, val elapsedNanos: Long) : MarketDataEvent
+    @Serializable
     data class MarketStatusChanged(val status: MarketStatus, val source: QuoteSource, val pair: CurrencyPair, val sessionId: String, val eventOrdinal: Long, val at: Instant, val elapsedNanos: Long) : MarketDataEvent
+    @Serializable
     data class AvailabilityChanged(
         val source: QuoteSource,
         val pair: CurrencyPair,
@@ -225,7 +238,9 @@ sealed interface MarketDataEvent {
         val evaluatedAt: Instant,
         val evaluatedElapsedNanos: Long,
     ) : MarketDataEvent
+    @Serializable
     data class QuoteReceived(val quote: MarketQuote) : MarketDataEvent
+    @Serializable
     data class Gap(val source: QuoteSource, val pair: CurrencyPair, val sessionId: String, val eventOrdinal: Long, val detectedAt: Instant, val elapsedNanos: Long, val reason: GapReason) : MarketDataEvent
 }
 
