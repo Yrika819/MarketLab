@@ -17,7 +17,7 @@ case "$mode" in
   preflight)
     mkdir -p "$diagnostics"
     exec > >(tee "$diagnostics/preflight.txt") 2>&1
-    for command in uname id stat python3 grep tee awk seq sleep timeout find mv cat adb; do require_command "$command"; done
+    for command in uname id stat python3 grep tee awk seq sleep timeout find mv cat; do require_command "$command"; done
     printf '%s\n' '=== Android Formal KVM preflight ==='
     uname -a
     id

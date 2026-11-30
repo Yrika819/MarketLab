@@ -42,6 +42,7 @@ Host-driven instrumentation creates a synthetic portfolio, force-stops the targe
 - Added explicit classifications for absent markers, marker-command failures/timeouts, ADB communication failure, emulator offline, and invalid/stale markers. Interruption cleanup is bounded and preserves the original failure.
 - Connected XML now requires all seven normal app/persistence tests to execute and exactly the five host-only process stages to be reported as skipped. Host stages are separately required and recorded as JSON.
 - Local Cloud verification after the changes: `clean :app:assembleDebug :core:test :app:lintDebug :app:compileDebugAndroidTestKotlin` passed offline; 93 JVM tests passed, Debug APK is 11,794,228 bytes with SHA-256 `44038ee56ebeaff36289ce2db1e06147ef85acfafb65bfc3c8d2e3a11790656f`, and Python host-evidence tests passed. This Cloud task has no `adb`, so it cannot provide API 26/36 process recovery evidence. A fresh PR CI/Formal run is required for the current commit.
+- First post-change Formal run `46412334861` failed before KVM diagnostics on both APIs because the preflight step required `adb` before `ReactiveCircus/android-emulator-runner` added platform-tools to `PATH`. The requirement has been moved to the test step, where `adb` is used; the prior failure did not test KVM or emulator startup. A follow-up run is needed.
 
 ## P-R6 — PARTIAL
 
