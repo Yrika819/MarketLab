@@ -25,6 +25,12 @@ REQUIRED_CONNECTED_METHODS = {
     "missingUnifiedInputRowIsClassifiedAsCorruptAndCannotBeOverwritten",
     "syntheticInputAndExactJpyCheckpointSurviveDatabaseCloseAndReopen",
     "revisionCasRejectsStaleWriterAcrossRoomInstancesAndSeparatesMissingFromCorrupt",
+    "operationSpecificSqliteCommitBoundariesAreAtomicAndIdempotent",
+    "recoveryCancellationResumesAfterEverySqliteCommitBoundary",
+    "isolatedMaxPageCountProducesSqliteFullForAccountCreationAndUpdate",
+    "readOnlySqliteConnectionRejectsLedgerCommitWithoutMemoryOrDurableAdvance",
+    "unsupportedLedgerMetadataAndFutureRoomVersionFailClosedWithoutReset",
+    "sqliteCheckpointAndJournalCorruptionNeverBecomesMissingOrFreshAccount",
 }
 
 
@@ -80,6 +86,24 @@ def classify_marker_probe(adb_state: str, command_status: int, stderr: str) -> s
     if not output.strip():
         return "marker_missing"
     return "marker_available"
+
+
+def classify_instrumentation(adb_state: str, command_status: int, output: str) -> str:
+    if command_status == 124 or command_status == 137:
+        return "instrumentation_timeout"
+    if adb_state == "offline":
+        return "emulator_offline"
+    if adb_state != "device":
+        return "adb_communication_failure"
+    if "FAILURES!!!" in output or "INSTRUMENTATION_FAILED" in output:
+        return "instrumentation_failure"
+    if command_status != 0:
+        return "instrumentation_unexpected_exit"
+    if "OK (1 test)" in output or "OK (1 tests)" in output:
+        return "instrumentation_success"
+    if "INSTRUMENTATION_STATUS" not in output and "INSTRUMENTATION_RESULT" not in output:
+        return "instrumentation_marker_unreached"
+    return "instrumentation_failure"
 
 
 def process_list_contains_pid(process_list: str, pid: int) -> bool:
@@ -169,6 +193,10 @@ def main() -> int:
     classify.add_argument("adb_state")
     classify.add_argument("command_status", type=int)
     classify.add_argument("stderr", nargs="?", default="")
+    stage = sub.add_parser("classify-stage")
+    stage.add_argument("adb_state")
+    stage.add_argument("command_status", type=int)
+    stage.add_argument("output", type=Path)
     process = sub.add_parser("process-present")
     process.add_argument("pid", type=int)
     process.add_argument("process_list", type=Path)
@@ -185,6 +213,8 @@ def main() -> int:
             print(json.dumps(summary, sort_keys=True))
         elif args.command == "classify-probe":
             print(classify_marker_probe(args.adb_state, args.command_status, args.stderr))
+        elif args.command == "classify-stage":
+            print(classify_instrumentation(args.adb_state, args.command_status, args.output.read_text(encoding="utf-8", errors="replace")))
         elif args.command == "process-present":
             try:
                 found = process_list_contains_pid(args.process_list.read_text(encoding="utf-8"), args.pid)

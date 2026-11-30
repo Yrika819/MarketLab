@@ -66,6 +66,15 @@ class FormalEvidenceTests(unittest.TestCase):
         self.assertEqual("adb_communication_failure", evidence.classify_marker_probe("", 1, "cannot connect to daemon"))
         self.assertEqual("marker_available", evidence.classify_marker_probe("device", 0, '{"testRunId":"current"}'))
 
+    def test_instrumentation_outcomes_distinguish_timeout_offline_failure_and_unreached_test(self):
+        passing = "INSTRUMENTATION_STATUS: test=test\nINSTRUMENTATION_CODE: -1\nOK (1 test)"
+        self.assertEqual("instrumentation_success", evidence.classify_instrumentation("device", 0, passing))
+        self.assertEqual("instrumentation_timeout", evidence.classify_instrumentation("device", 124, ""))
+        self.assertEqual("emulator_offline", evidence.classify_instrumentation("offline", 1, ""))
+        self.assertEqual("adb_communication_failure", evidence.classify_instrumentation("", 1, ""))
+        self.assertEqual("instrumentation_failure", evidence.classify_instrumentation("device", 0, "INSTRUMENTATION_FAILED: test"))
+        self.assertEqual("instrumentation_marker_unreached", evidence.classify_instrumentation("device", 0, "Error: could not start instrumentation"))
+
     def test_android_pid_detection_uses_header_column_not_first_field(self):
         process_list = "USER PID PPID NAME\n5627 81 1 com.marketlab:worker\nrunner 5627 1 com.yrika819.marketlab\n"
         self.assertTrue(evidence.process_list_contains_pid(process_list, 5627))
@@ -93,9 +102,10 @@ class FormalEvidenceTests(unittest.TestCase):
             xml = Path(directory) / "tests.xml"
             skipped = "".join(f'<testcase name="{name}"><skipped/></testcase>' for name in sorted(evidence.HOST_ONLY_METHODS))
             executed = "".join(f'<testcase name="{name}"/>' for name in sorted(evidence.REQUIRED_CONNECTED_METHODS))
-            xml.write_text(f'<testsuite tests="12" failures="0" errors="0" skipped="5">{executed}{skipped}</testsuite>', encoding="utf-8")
+            total = len(evidence.REQUIRED_CONNECTED_METHODS) + len(evidence.HOST_ONLY_METHODS)
+            xml.write_text(f'<testsuite tests="{total}" failures="0" errors="0" skipped="{len(evidence.HOST_ONLY_METHODS)}">{executed}{skipped}</testsuite>', encoding="utf-8")
             result = evidence.summarize_xml([xml])
-            self.assertEqual(12, result["tests"])
+            self.assertEqual(total, result["tests"])
             self.assertEqual(sorted(evidence.REQUIRED_CONNECTED_METHODS), result["executedCases"])
 
     def test_connected_xml_rejects_extra_skipped_test(self):
@@ -103,7 +113,8 @@ class FormalEvidenceTests(unittest.TestCase):
             xml = Path(directory) / "tests.xml"
             skipped = "".join(f'<testcase name="{name}"><skipped/></testcase>' for name in sorted(evidence.HOST_ONLY_METHODS))
             executed = "".join(f'<testcase name="{name}"/>' for name in sorted(evidence.REQUIRED_CONNECTED_METHODS))
-            xml.write_text(f'<testsuite tests="13" failures="0" errors="0" skipped="6">{executed}<testcase name="extraSkip"><skipped/></testcase>{skipped}</testsuite>', encoding="utf-8")
+            total = len(evidence.REQUIRED_CONNECTED_METHODS) + len(evidence.HOST_ONLY_METHODS) + 1
+            xml.write_text(f'<testsuite tests="{total}" failures="0" errors="0" skipped="{len(evidence.HOST_ONLY_METHODS) + 1}">{executed}<testcase name="extraSkip"><skipped/></testcase>{skipped}</testsuite>', encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "skip set differs"):
                 evidence.summarize_xml([xml])
 

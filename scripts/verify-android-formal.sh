@@ -17,7 +17,7 @@ case "$mode" in
   preflight)
     mkdir -p "$diagnostics"
     exec > >(tee "$diagnostics/preflight.txt") 2>&1
-    for command in uname id stat python3 grep tee awk seq sleep timeout find mv cat; do require_command "$command"; done
+    for command in uname id stat python3 grep tee awk seq sleep timeout find mv cat tr sort rm git; do require_command "$command"; done
     printf '%s\n' '=== Android Formal KVM preflight ==='
     uname -a
     id
@@ -40,7 +40,7 @@ PY
     ;;
   test)
     [[ "$api" == 26 || "$api" == 36 ]] || fail 'test mode requires API 26 or 36'
-    for command in adb python3 timeout grep tee awk sleep find ps; do require_command "$command"; done
+    for command in adb python3 timeout grep tee awk sleep find ps tr sort rm cat mv seq git; do require_command "$command"; done
     mkdir -p "$diagnostics"
     run_id="gh-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-1}-api${api}-$(python3 -c 'import uuid; print(uuid.uuid4().hex[:12])')"
     serial="${ANDROID_SERIAL:-}"
@@ -134,7 +134,7 @@ PY
     }
     run_stage() {
       local method="$1" argument_stage="$2" marker_stage="$3" expected_account="$4"
-      local output="$diagnostics/stage-${argument_stage}-api${api}.txt"
+      local output="$diagnostics/stage-${argument_stage}-api${api}.txt" adb_state classification
       printf 'stage_start stage=%s method=%s\n' "$argument_stage" "$method" >> "$diagnostics/host-api${api}.txt"
       wait_online
       verify_packages
@@ -148,10 +148,13 @@ PY
         "$runner" > "$output" 2>&1
       local status=$?
       set -e
+      if adb_state="$("${adb_cmd[@]}" get-state 2>/dev/null)"; then :; else adb_state=''; fi
+      classification="$(python3 scripts/formal_android_evidence.py classify-stage "$adb_state" "$status" "$output")"
+      printf 'instrumentation_exit stage=%s status=%s adb_state=%s classification=%s\n' \
+        "$argument_stage" "$status" "${adb_state:-unknown}" "$classification" >> "$diagnostics/host-api${api}.txt"
+      [[ "$classification" == instrumentation_success ]] || fail "instrumentation stage $argument_stage classified as $classification (exit $status; adb state=${adb_state:-unknown})"
       wait_online
       verify_packages
-      grep -q 'FAILURES!!!' "$output" && fail "instrumentation stage $argument_stage reported a failure"
-      grep -Eq 'OK \(1 tests?\)' "$output" || fail "instrumentation stage $argument_stage did not report exactly one passing test (exit $status)"
       local marker="$diagnostics/marker-${marker_stage}-api${api}.json"
       pull_marker "$marker_stage" "$expected_account" "$marker"
       append_stage "$marker" PASS
@@ -199,6 +202,7 @@ PY
     run_stage prepareInterruptedRecoverySnapshot interrupt-prepare interrupt-prepare "$(account interrupted)"
 
     wait_online
+    verify_packages
     "${adb_cmd[@]}" shell am force-stop "$app_id"
     interrupt_output="$diagnostics/stage-interrupt-api${api}.txt"
       timeout --signal=TERM --kill-after=5s 300 "${adb_cmd[@]}" shell am instrument -w -r \
@@ -291,6 +295,10 @@ PY
       sleep 1
     done
     [[ "$process_gone" -eq 1 ]] || fail "target PID $terminated_pid remained alive after the committed recovery marker"
+    printf 'intentional_process_termination run=%s account=%s pid=%s exit=%s pid_absent=true\n' \
+      "$run_id" "$interrupted_account" "$terminated_pid" "$interrupt_status" >> "$diagnostics/host-api${api}.txt"
+    wait_online
+    verify_packages
     trap - EXIT
     python3 scripts/formal_android_evidence.py append-stage "$summary" "$context" "$marker_path" INTENTIONAL_PROCESS_TERMINATION --host-json \
       '{"serial":"'"$serial"'","hostCommandExit":'"$interrupt_status"',"terminatedPid":'"$terminated_pid"',"pidObservedAbsent":true}'

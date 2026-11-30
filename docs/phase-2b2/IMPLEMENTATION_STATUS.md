@@ -2,6 +2,16 @@
 
 **Status: PARTIAL; Draft review only. Not ready to merge.** This implementation began only after PR #5 was merged and the resulting `main` SHA, tree and Required CI were verified. It is limited to synthetic market events and virtual JPY ledger data.
 
+## 2026-11-30 continuation: P-R4/P-R6 and Formal remediation
+
+The current PR #6 branch started from HEAD `e43166b7bb7942d20a257eaf823dbb2ca7015cbc`, based on main `7be004150d495736437b875961ca60cf35c572f2`. It remains OPEN / Draft. The following work is being added as one remediation set; Android runtime evidence for these additions is pending a new API 26/36 Formal run.
+
+- Added operation-specific A–E SQLite transaction fault matrices for order acceptance, market/limit/stop fills, FIFO partial close with positive and negative settlements, cancellation, expiration, and expiration-versus-fill. Added recovery-cancellation and recovery-completion boundary/resume matrices.
+- Added isolated `SQLITE_FULL` tests for account creation and updates, an actual read-only SQLite connection write rejection, unsupported ledger/policy and future Room-version fail-closed checks, and checkpoint/journal corruption fixtures. These tests must execute on Android before the corresponding P-R4/P-R6 claims become PASS. Forward migration and filesystem permission denial are not covered by these additions.
+- Formal host scripts now preflight the shell tools they use and classify instrumentation timeout, offline emulator, ADB failure, missing test output, and instrumentation failure. Per-stage package/API/boot/runner checks and unique run-ID evidence remain required. XML validation follows the exact connected test set and keeps the five host-only process methods distinct from executed tests.
+- Local Cloud verification of the current worktree passed offline clean Debug build, Android Lint, instrumentation compilation, and `:core:test` (93 passed, 0 failed, 0 skipped). The app unit-test task is `NO-SOURCE`. APK: 11,794,228 bytes; SHA-256 `44038ee56ebeaff36289ce2db1e06147ef85acfafb65bfc3c8d2e3a11790656f`. Python host-evidence tests: 8 passed. The Cloud task has no ADB/emulator, so these results do not replace Android Formal.
+- Latest remote CI/Formal evidence still belongs to the earlier HEAD `e43166b7bb7942d20a257eaf823dbb2ca7015cbc`; it cannot be used as evidence for the additions above. Final acceptance stays PARTIAL until Required CI and all connected plus host-controlled recovery stages pass on one final HEAD.
+
 ## P-R1 — IMPLEMENTED; API 26/36 Room instrumentation PASS
 
 - Account creation is create-only at expected revision `null`, starts at revision 1, and constructor failure raises `LedgerAccountCreationException`; it cannot silently return an in-memory-only new account.

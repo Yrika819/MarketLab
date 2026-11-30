@@ -1,22 +1,34 @@
 package com.yrika819.marketlab.persistence
 
+import android.database.sqlite.SQLiteDatabase
+import android.database.sqlite.SQLiteException
+import android.database.sqlite.SQLiteFullException
 import androidx.room.Room
+import androidx.room.RoomDatabase
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.yrika819.marketlab.core.marketdata.ConnectionState
 import com.yrika819.marketlab.core.marketdata.CurrencyPair
 import com.yrika819.marketlab.core.marketdata.MarketDataEvent
+import com.yrika819.marketlab.core.marketdata.MarketQuote
+import com.yrika819.marketlab.core.marketdata.MarketStatus
 import com.yrika819.marketlab.core.marketdata.QuoteSource
+import com.yrika819.marketlab.core.virtualledger.LedgerEntry
+import com.yrika819.marketlab.core.virtualledger.LedgerEventCursor
 import com.yrika819.marketlab.core.virtualledger.VirtualInstrument
 import com.yrika819.marketlab.core.virtualledger.VirtualLedger
 import com.yrika819.marketlab.core.virtualledger.VirtualOrder
 import com.yrika819.marketlab.core.virtualledger.OrderAction
+import com.yrika819.marketlab.core.virtualledger.OrderStatus
 import com.yrika819.marketlab.core.virtualledger.PositionSide
 import com.yrika819.marketlab.core.virtualledger.LedgerResult
 import com.yrika819.marketlab.core.virtualledger.LedgerCommitOutcome
 import com.yrika819.marketlab.core.virtualledger.LedgerAccountCreationException
 import com.yrika819.marketlab.core.virtualledger.LedgerInputPayload
+import com.yrika819.marketlab.core.virtualledger.LedgerSnapshot
+import com.yrika819.marketlab.core.virtualledger.LedgerSnapshotCommitter
 import com.yrika819.marketlab.core.virtualledger.MarketEventResult
+import com.yrika819.marketlab.core.virtualledger.VirtualOrderKind
 import java.math.BigDecimal
 import java.time.Instant
 import org.junit.Assert.assertEquals
@@ -29,6 +41,371 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class VirtualLedgerPersistenceInstrumentedTest {
+    @Test
+    fun operationSpecificSqliteCommitBoundariesAreAtomicAndIdempotent() {
+        val cases = listOf("order-acceptance", "market-limit-stop-fill", "fifo-partial-close", "cancel", "expire", "expire-fill-race")
+        for (case in cases) {
+            for (boundary in LedgerCommitBoundary.entries) {
+                verifyOperationBoundary(case, boundary)
+            }
+        }
+    }
+
+    @Test
+    fun recoveryCancellationResumesAfterEverySqliteCommitBoundary() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        for ((recoveryTarget, transactionIndex) in listOf("recovery-cancel" to 3, "recovery-complete" to 4)) {
+          for (boundary in LedgerCommitBoundary.entries) {
+            val name = "ledger-$recoveryTarget-${boundary.name.lowercase()}-${System.nanoTime()}.db"
+            val database = Room.databaseBuilder(context, VirtualLedgerDatabase::class.java, name)
+                .allowMainThreadQueries()
+                .build()
+            try {
+                val accountId = "$recoveryTarget-${boundary.name}"
+                val fault = CommitFaultPlan()
+                val store = RoomLedgerSnapshotCommitter.withFaultInjector(database, fault::observe)
+                val pair = CurrencyPair.of("EUR", "JPY")
+                val feed = MatrixSyntheticFeed(null, pair, "$recoveryTarget-${boundary.name}")
+                val ledger = VirtualLedger(accountId, VirtualInstrument(pair, BigDecimal("0.001")), BigDecimal("100000"), snapshotCommitter = store)
+                feed.attach(ledger)
+                feed.connectAndQuote("150.000", "150.002")
+                feed.accept(openOrder("pending-a", "1000", PositionSide.LONG, VirtualOrderKind.LIMIT, "149.000"))
+                feed.accept(openOrder("pending-b", "1000", PositionSide.SHORT, VirtualOrderKind.STOP, "151.000"))
+                val before = ledger.snapshot()
+                assertEquals(2, before.orders.count { it.status == OrderStatus.WORKING })
+
+                fault.arm(boundary, transactionIndex = transactionIndex)
+                val firstRestore = store.restoreLedger(accountId)
+                assertTrue("fault injector did not reach $recoveryTarget at $boundary", fault.injected)
+                val partial = store.load(accountId)!!
+                assertTrue(VirtualLedger.replay(partial).valid)
+                if (boundary == LedgerCommitBoundary.AFTER_TRANSACTION_COMMIT) {
+                    assertNotNull(firstRestore)
+                    assertTrue(firstRestore!!.persistenceCommitFailure() == null)
+                    assertEquals(0, partial.orders.count { it.status == OrderStatus.WORKING })
+                    assertEquals(1, partial.inputJournal.count { it.payload is LedgerInputPayload.RecoveryCompleted })
+                } else {
+                    assertNotNull(firstRestore)
+                    assertTrue(firstRestore!!.snapshot().halted)
+                    assertEquals((transactionIndex - 1).toLong(), partial.commitRevision - before.commitRevision)
+                    assertEquals((transactionIndex - 2), partial.orders.count { it.status == OrderStatus.CANCELLED })
+                    assertEquals(2 - (transactionIndex - 2), partial.orders.count { it.status == OrderStatus.WORKING })
+                    assertTrue(partial.inputJournal.last().payload is LedgerInputPayload.RecoveryCancellation)
+                    assertEquals(0, partial.inputJournal.count { it.payload is LedgerInputPayload.RecoveryCompleted })
+                }
+
+                val resumed = if (boundary == LedgerCommitBoundary.AFTER_TRANSACTION_COMMIT) {
+                    requireNotNull(firstRestore)
+                } else {
+                    RoomLedgerSnapshotCommitter(database).restoreLedger(accountId)!!
+                }
+                val recovered = resumed.snapshot()
+                assertEquals(0, recovered.orders.count { it.status == OrderStatus.WORKING })
+                assertEquals(setOf("pending-a", "pending-b"), recovered.orders.filter { it.status == OrderStatus.CANCELLED }.map { it.order.orderId }.toSet())
+                val recoveryCancels = recovered.inputJournal.mapNotNull { it.payload as? LedgerInputPayload.RecoveryCancellation }
+                assertEquals(2, recoveryCancels.size)
+                assertEquals(2, recoveryCancels.map { it.orderId }.distinct().size)
+                assertEquals(2, recoveryCancels.map { it.commandId }.distinct().size)
+                assertEquals(1, recovered.inputJournal.count { it.payload is LedgerInputPayload.RecoveryCompleted })
+                assertEquals(before.cashBalanceJpy, recovered.cashBalanceJpy)
+                assertEquals(before.lots, recovered.lots)
+                assertTrue(VirtualLedger.replay(recovered).valid)
+                assertTrue(resumed.audit().valid)
+                android.util.Log.i("MarketLabFaultMatrix", "PASS operation=$recoveryTarget boundary=$boundary injected=true beforeRevision=${before.commitRevision} afterRevision=${recovered.commitRevision} cancellations=${recoveryCancels.size}")
+            } finally {
+                database.close()
+                context.deleteDatabase(name)
+            }
+          }
+        }
+    }
+
+    @Test
+    fun isolatedMaxPageCountProducesSqliteFullForAccountCreationAndUpdate() {
+        verifySqliteFullDuringAccountCreation()
+        verifySqliteFullDuringExistingAccountUpdate()
+    }
+
+    @Test
+    fun readOnlySqliteConnectionRejectsLedgerCommitWithoutMemoryOrDurableAdvance() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val name = "ledger-read-only-${System.nanoTime()}.db"
+        val database = Room.databaseBuilder(context, VirtualLedgerDatabase::class.java, name)
+            .setJournalMode(RoomDatabase.JournalMode.TRUNCATE)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            val pair = CurrencyPair.of("EUR", "JPY")
+            val accountId = "read-only-account"
+            val durableStore = RoomLedgerSnapshotCommitter(database)
+            val readOnlyStore = ReadOnlyProbeCommitter(durableStore, context.getDatabasePath(name).absolutePath)
+            val ledger = VirtualLedger(accountId, VirtualInstrument(pair, BigDecimal("0.001")), BigDecimal("75000"), snapshotCommitter = readOnlyStore)
+            val feed = MatrixSyntheticFeed(ledger, pair, "read-only-session")
+            feed.connectAndQuote("150.000", "150.002")
+            val before = ledger.snapshot()
+
+            readOnlyStore.rejectWritesUsingReadOnlyConnection = true
+            val update = feed.nextQuote("150.003", "150.005")
+            val result = ledger.onMarketEvent(update.event, update.at, update.elapsedNanos, update.at)
+            assertTrue("read-only commit was not rejected: $result", result is MarketEventResult.IntegrityFailure)
+            val actualFailure = requireNotNull(readOnlyStore.sqliteFailure)
+            assertTrue("expected a SQLite read-only error, got ${actualFailure.message}",
+                actualFailure.message.orEmpty().contains("read-only", ignoreCase = true) || actualFailure.message.orEmpty().contains("readonly", ignoreCase = true))
+            assertTrue(ledger.persistenceCommitFailure() is LedgerCommitOutcome.NotCommitted)
+            assertTrue(ledger.snapshot().halted)
+            assertEquals(before, ledger.snapshot().copy(halted = before.halted))
+            assertEquals(before, durableStore.load(accountId))
+            assertTrue(VirtualLedger.replay(durableStore.load(accountId)!!).valid)
+
+            readOnlyStore.rejectWritesUsingReadOnlyConnection = false
+            val restored = durableStore.restoreLedger(accountId)!!
+            assertTrue(restored.audit().valid)
+            assertTrue(VirtualLedger.replay(restored.snapshot()).valid)
+            assertTrue(restored.accountValuation(feed.now.plusSeconds(2), feed.elapsedNanos + 2_000_000_000L) is
+                com.yrika819.marketlab.core.virtualledger.AccountValuation.Unavailable)
+        } finally {
+            database.close()
+            context.deleteDatabase(name)
+        }
+    }
+
+    @Test
+    fun unsupportedLedgerMetadataAndFutureRoomVersionFailClosedWithoutReset() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        for (column in listOf("schemaVersion", "policyVersion")) {
+            val name = "ledger-unsupported-$column-${System.nanoTime()}.db"
+            val accountId = "unsupported-$column"
+            val database = Room.databaseBuilder(context, VirtualLedgerDatabase::class.java, name).allowMainThreadQueries().build()
+            try {
+                val store = RoomLedgerSnapshotCommitter(database)
+                val ledger = VirtualLedger(accountId, VirtualInstrument(CurrencyPair.of("EUR", "JPY"), BigDecimal("0.001")), BigDecimal("80000"), snapshotCommitter = store)
+                val original = ledger.snapshot()
+                if (column == "schemaVersion") {
+                    database.openHelper.writableDatabase.execSQL("UPDATE ledger_checkpoint SET schemaVersion = 2 WHERE accountId = ?", arrayOf<Any>(accountId))
+                } else {
+                    database.openHelper.writableDatabase.execSQL("UPDATE ledger_checkpoint SET policyVersion = 'future-policy-v99' WHERE accountId = ?", arrayOf<Any>(accountId))
+                }
+                val result = store.loadResult(accountId)
+                assertTrue("unsupported $column was exposed as a normal account: $result", result is LedgerAccountLoadResult.Corrupt || result is LedgerAccountLoadResult.Unavailable)
+                assertTrue("unsupported $column was misclassified as missing", result !is LedgerAccountLoadResult.NotFound)
+                val creation = assertThrows(LedgerAccountCreationException::class.java) {
+                    VirtualLedger(accountId, original.accountConfiguration.instrument, original.initialCashJpy, snapshotCommitter = store)
+                }
+                assertTrue(creation.outcome is LedgerCommitOutcome.Conflict)
+                val checkpoint = requireNotNull(database.ledgerDao().checkpoint(accountId))
+                assertEquals(if (column == "schemaVersion") 2 else 1, checkpoint.schemaVersion)
+                if (column == "policyVersion") assertEquals("future-policy-v99", checkpoint.policyVersion)
+                assertEquals(1, database.ledgerDao().inputs(accountId).size)
+            } finally {
+                database.close()
+                context.deleteDatabase(name)
+            }
+        }
+
+        val futureName = "ledger-future-room-version-${System.nanoTime()}.db"
+        val futureAccount = "future-room-account"
+        val first = Room.databaseBuilder(context, VirtualLedgerDatabase::class.java, futureName).allowMainThreadQueries().build()
+        try {
+            VirtualLedger(futureAccount, VirtualInstrument(CurrencyPair.of("EUR", "JPY"), BigDecimal("0.001")), BigDecimal("90000"), snapshotCommitter = RoomLedgerSnapshotCommitter(first))
+            first.openHelper.writableDatabase.execSQL("PRAGMA user_version = 2")
+        } finally {
+            first.close()
+        }
+        val unsupportedOpen = Room.databaseBuilder(context, VirtualLedgerDatabase::class.java, futureName).allowMainThreadQueries().build()
+        val openFailure = runCatching { unsupportedOpen.openHelper.writableDatabase }.exceptionOrNull()
+        unsupportedOpen.close()
+        assertNotNull("Room opened a future schema without an explicit migration", openFailure)
+        val raw = SQLiteDatabase.openDatabase(context.getDatabasePath(futureName).absolutePath, null, SQLiteDatabase.OPEN_READWRITE)
+        try {
+            assertEquals(2L, raw.rawQuery("PRAGMA user_version", null).use { cursor -> cursor.moveToFirst(); cursor.getLong(0) })
+            raw.execSQL("PRAGMA user_version = 1") // restore the isolated test fixture, not a product database
+        } finally {
+            raw.close()
+        }
+        val recovered = Room.databaseBuilder(context, VirtualLedgerDatabase::class.java, futureName).allowMainThreadQueries().build()
+        try {
+            assertTrue(RoomLedgerSnapshotCommitter(recovered).loadResult(futureAccount) is LedgerAccountLoadResult.Loaded)
+        } finally {
+            recovered.close()
+            context.deleteDatabase(futureName)
+        }
+    }
+
+    @Test
+    fun sqliteCheckpointAndJournalCorruptionNeverBecomesMissingOrFreshAccount() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val fixtures = listOf("checkpoint-missing", "financial-row-missing", "financial-sequence-gap", "input-sequence-gap", "revision-mismatch", "snapshot-invalid-json")
+        for (fixture in fixtures) {
+            val name = "ledger-corrupt-$fixture-${System.nanoTime()}.db"
+            val accountId = "corrupt-$fixture"
+            val database = Room.databaseBuilder(context, VirtualLedgerDatabase::class.java, name).allowMainThreadQueries().build()
+            try {
+                val pair = CurrencyPair.of("EUR", "JPY")
+                val store = RoomLedgerSnapshotCommitter(database)
+                val ledger = VirtualLedger(accountId, VirtualInstrument(pair, BigDecimal("0.001")), BigDecimal("60000"), snapshotCommitter = store)
+                val feed = MatrixSyntheticFeed(ledger, pair, fixture)
+                feed.connectAndQuote("150.000", "150.002")
+                assertTrue(feed.accept(openOrder("corruption-fill", "1000", PositionSide.LONG)) is LedgerResult.Accepted)
+                feed.publishQuote("150.002", "150.004")
+                assertTrue(database.ledgerDao().journal(accountId).isNotEmpty())
+                val beforeMutation = requireNotNull(database.ledgerDao().checkpoint(accountId))
+                val inputCount = database.ledgerDao().inputs(accountId).size
+                when (fixture) {
+                    "checkpoint-missing" -> database.openHelper.writableDatabase.execSQL("DELETE FROM ledger_checkpoint WHERE accountId = ?", arrayOf<Any>(accountId))
+                    "financial-row-missing" -> database.openHelper.writableDatabase.execSQL("DELETE FROM ledger_journal WHERE accountId = ? AND sequence = 1", arrayOf<Any>(accountId))
+                    "financial-sequence-gap" -> database.openHelper.writableDatabase.execSQL("UPDATE ledger_journal SET sequence = 99 WHERE accountId = ? AND sequence = 1", arrayOf<Any>(accountId))
+                    "input-sequence-gap" -> database.openHelper.writableDatabase.execSQL("UPDATE ledger_input_journal SET sequence = 99 WHERE accountId = ? AND sequence = 2", arrayOf<Any>(accountId))
+                    "revision-mismatch" -> database.openHelper.writableDatabase.execSQL("UPDATE ledger_checkpoint SET revision = revision + 1 WHERE accountId = ?", arrayOf<Any>(accountId))
+                    "snapshot-invalid-json" -> database.openHelper.writableDatabase.execSQL("UPDATE ledger_checkpoint SET snapshotJson = '{' WHERE accountId = ?", arrayOf<Any>(accountId))
+                }
+                val load = store.loadResult(accountId)
+                assertTrue("$fixture corruption was not rejected: $load", load is LedgerAccountLoadResult.Corrupt || load is LedgerAccountLoadResult.Unavailable)
+                assertTrue("$fixture corruption was incorrectly treated as missing", load !is LedgerAccountLoadResult.NotFound)
+                assertTrue("$fixture corruption was exposed as a healthy account", load !is LedgerAccountLoadResult.Loaded)
+                val createFailure = assertThrows(LedgerAccountCreationException::class.java) {
+                    VirtualLedger(accountId, VirtualInstrument(pair, BigDecimal("0.001")), BigDecimal("60000"), snapshotCommitter = store)
+                }
+                assertTrue("existing corrupt account must not be initialized: ${createFailure.outcome}",
+                    createFailure.outcome is LedgerCommitOutcome.Conflict || createFailure.outcome is LedgerCommitOutcome.CorruptAccount)
+                assertEquals(inputCount, database.ledgerDao().inputs(accountId).size)
+                if (fixture == "checkpoint-missing") {
+                    assertNull(database.ledgerDao().checkpoint(accountId))
+                    assertTrue(database.ledgerDao().journal(accountId).isNotEmpty())
+                } else {
+                    val afterMutation = requireNotNull(database.ledgerDao().checkpoint(accountId))
+                    assertEquals(beforeMutation.revision + if (fixture == "revision-mismatch") 1 else 0, afterMutation.revision)
+                    assertTrue(database.ledgerDao().inputs(accountId).isNotEmpty())
+                }
+                android.util.Log.i("MarketLabStorageFault", "PASS fixture=$fixture load=${load::class.java.simpleName} outcome=${createFailure.outcome::class.java.simpleName}")
+            } finally {
+                database.close()
+                context.deleteDatabase(name)
+            }
+        }
+    }
+
+    private fun verifySqliteFullDuringAccountCreation() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val name = "ledger-full-create-${System.nanoTime()}.db"
+        val database = Room.databaseBuilder(context, VirtualLedgerDatabase::class.java, name)
+            .setJournalMode(RoomDatabase.JournalMode.TRUNCATE)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            exhaustIsolatedSqliteCapacity(database)
+            val store = RoomLedgerSnapshotCommitter(database)
+            val pair = CurrencyPair.of("EUR", "JPY")
+            var failedAccountId: String? = null
+            var sqliteReason = ""
+            for (index in 0 until 100) {
+                val accountId = "capacity-account-$index"
+                try {
+                    VirtualLedger(accountId, VirtualInstrument(pair, BigDecimal("0.001")), BigDecimal("50000"), snapshotCommitter = store)
+                } catch (failure: LedgerAccountCreationException) {
+                    val outcome = failure.outcome as? LedgerCommitOutcome.NotCommitted
+                        ?: throw AssertionError("capacity failure had ambiguous/non-not-committed outcome: ${failure.outcome}", failure)
+                    sqliteReason = outcome.reason
+                    if (sqliteReason.contains("full", ignoreCase = true)) {
+                        failedAccountId = accountId
+                        break
+                    }
+                    throw AssertionError("account creation failed without SQLITE_FULL evidence: $sqliteReason", failure)
+                }
+            }
+            val failedId = requireNotNull(failedAccountId) { "isolated DB never produced SQLITE_FULL during account creation" }
+            assertTrue("SQLite error was not classified as full: $sqliteReason", sqliteReason.contains("full", ignoreCase = true))
+            assertTrue(store.loadResult(failedId) is LedgerAccountLoadResult.NotFound)
+            assertNull(database.ledgerDao().checkpoint(failedId))
+            assertTrue(database.ledgerDao().inputs(failedId).isEmpty())
+            android.util.Log.i("MarketLabStorageFault", "PASS case=account-create error=$sqliteReason failedAccount=$failedId")
+        } finally {
+            database.close()
+            context.deleteDatabase(name)
+        }
+    }
+
+    private fun verifySqliteFullDuringExistingAccountUpdate() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val name = "ledger-full-update-${System.nanoTime()}.db"
+        val database = Room.databaseBuilder(context, VirtualLedgerDatabase::class.java, name)
+            .setJournalMode(RoomDatabase.JournalMode.TRUNCATE)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            val pair = CurrencyPair.of("EUR", "JPY")
+            val accountId = "capacity-update-account"
+            val store = RoomLedgerSnapshotCommitter(database)
+            val ledger = VirtualLedger(accountId, VirtualInstrument(pair, BigDecimal("0.001")), BigDecimal("125000"), snapshotCommitter = store)
+            val feed = MatrixSyntheticFeed(ledger, pair, "capacity-update-session")
+            feed.connectAndQuote("150.000", "150.002")
+            exhaustIsolatedSqliteCapacity(database)
+
+            var failedBefore: LedgerSnapshot? = null
+            var sqliteReason = ""
+            var failedUpdate: FeedUpdate? = null
+            for (index in 0 until 100) {
+                val update = feed.nextQuote("150.000", "150.002")
+                val before = store.load(accountId)!!
+                val result = ledger.onMarketEvent(update.event, update.at, update.elapsedNanos, update.at)
+                if (result is MarketEventResult.IntegrityFailure) {
+                    val outcome = ledger.persistenceCommitFailure() as? LedgerCommitOutcome.NotCommitted
+                        ?: throw AssertionError("update failure was not NotCommitted: ${ledger.persistenceCommitFailure()}")
+                    sqliteReason = outcome.reason
+                    assertTrue("SQLite update failure was not SQLITE_FULL: $sqliteReason", sqliteReason.contains("full", ignoreCase = true))
+                    failedBefore = before
+                    failedUpdate = update
+                    assertEquals(before, store.load(accountId))
+                    assertEquals(before, ledger.snapshot().copy(halted = before.halted))
+                    assertTrue(ledger.snapshot().halted)
+                    assertTrue(VirtualLedger.replay(before).valid)
+                    assertTrue(ledger.onMarketEvent(update.event, update.at, update.elapsedNanos, update.at) is MarketEventResult.IntegrityFailure)
+                    assertEquals(before, store.load(accountId))
+                    break
+                }
+                assertTrue("unexpected non-applied update while filling the isolated database: $result", result is MarketEventResult.Applied)
+            }
+            val beforeFailure = requireNotNull(failedBefore) { "isolated DB never produced SQLITE_FULL during existing-account update" }
+            requireNotNull(failedUpdate)
+            val sqlite = database.openHelper.writableDatabase
+            sqlite.execSQL("PRAGMA max_page_count = 1073741823")
+            val restored = store.restoreLedger(accountId)!!
+            assertTrue(VirtualLedger.replay(restored.snapshot()).valid)
+            assertTrue(restored.audit().valid)
+            assertEquals(beforeFailure.cashBalanceJpy, restored.snapshot().cashBalanceJpy)
+            assertEquals(beforeFailure.lots, restored.snapshot().lots)
+            assertTrue(restored.accountValuation(feed.now.plusSeconds(2), feed.elapsedNanos + 2_000_000_000L) is
+                com.yrika819.marketlab.core.virtualledger.AccountValuation.Unavailable)
+            android.util.Log.i("MarketLabStorageFault", "PASS case=existing-account-update error=$sqliteReason revision=${beforeFailure.commitRevision} inputSequence=${beforeFailure.inputJournal.last().sequence}")
+        } finally {
+            database.close()
+            context.deleteDatabase(name)
+        }
+    }
+
+    private fun exhaustIsolatedSqliteCapacity(database: VirtualLedgerDatabase): SQLiteFullException {
+        val sqlite = database.openHelper.writableDatabase
+        sqlite.execSQL("CREATE TABLE isolated_capacity_fill (payload BLOB NOT NULL)")
+        val pageCount = sqlite.query("PRAGMA page_count").use { cursor -> cursor.moveToFirst(); cursor.getLong(0) }
+        val requestedLimit = pageCount + 2
+        val appliedLimit = sqlite.query("PRAGMA max_page_count = $requestedLimit").use { cursor -> cursor.moveToFirst(); cursor.getLong(0) }
+        assertEquals(requestedLimit, appliedLimit)
+        val payload = ByteArray(8192) { (it % 251).toByte() }
+        var full: SQLiteFullException? = null
+        for (index in 0 until 32) {
+            try {
+                sqlite.execSQL("INSERT INTO isolated_capacity_fill(payload) VALUES(?)", arrayOf<Any>(payload))
+            } catch (failure: SQLiteFullException) {
+                full = failure
+                break
+            }
+        }
+        val actual = requireNotNull(full) { "bounded test DB did not emit SQLiteFullException before configured max_page_count" }
+        assertTrue("SQLiteFullException lacked a full-storage diagnostic: ${actual.message}", actual.message.orEmpty().contains("full", ignoreCase = true))
+        assertEquals(appliedLimit, sqlite.query("PRAGMA max_page_count").use { cursor -> cursor.moveToFirst(); cursor.getLong(0) })
+        android.util.Log.i("MarketLabStorageFault", "fixture reached real SQLITE_FULL pageCount=${sqlite.query("PRAGMA page_count").use { cursor -> cursor.moveToFirst(); cursor.getLong(0) }} maxPageCount=$appliedLimit")
+        return actual
+    }
+
     @Test
     fun sqliteTransactionBoundariesRollbackBeforeCommitAndResolveLostResponseAfterCommit() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
@@ -348,6 +725,304 @@ class VirtualLedgerPersistenceInstrumentedTest {
             dbA.close()
             dbB.close()
             context.deleteDatabase(name)
+        }
+    }
+
+    private fun verifyOperationBoundary(case: String, boundary: LedgerCommitBoundary) {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val name = "ledger-matrix-$case-${boundary.name.lowercase()}-${System.nanoTime()}.db"
+        val accountId = "matrix-$case-${boundary.name}"
+        val database = Room.databaseBuilder(context, VirtualLedgerDatabase::class.java, name)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            val pair = CurrencyPair.of("EUR", "JPY")
+            val fault = CommitFaultPlan()
+            val store = RoomLedgerSnapshotCommitter.withFaultInjector(database, fault::observe)
+            val ledger = VirtualLedger(accountId, VirtualInstrument(pair, BigDecimal("0.001")), BigDecimal("250000"), snapshotCommitter = store)
+            val feed = MatrixSyntheticFeed(ledger, pair, "matrix-$case-${boundary.name}")
+            feed.connectAndQuote("150.000", "150.002")
+            val scenario = prepareOperationScenario(case, ledger, feed)
+            val before = ledger.snapshot()
+
+            fault.arm(boundary)
+            val result = scenario.execute(ledger)
+            assertTrue("$case did not reach injected boundary $boundary", fault.injected)
+            val durable = store.load(accountId)!!
+            if (boundary == LedgerCommitBoundary.AFTER_TRANSACTION_COMMIT) {
+                assertTrue("$case did not resolve its committed result: $result", scenario.isSuccess(result))
+                assertEquals(before.commitRevision + 1, durable.commitRevision)
+                assertEquals(durable.inputJournal.last().sequence, durable.commitRevision)
+                scenario.verify(before, durable)
+                assertEquals(durable, ledger.snapshot())
+                val revisionAfterCommit = durable.commitRevision
+                val inputCountAfterCommit = durable.inputJournal.size
+                val retryResult = scenario.execute(ledger)
+                assertTrue("$case retry unexpectedly failed: $retryResult", retryResult !is LedgerResult.IntegrityFailure && retryResult !is MarketEventResult.IntegrityFailure)
+                assertEquals(revisionAfterCommit, ledger.snapshot().commitRevision)
+                assertEquals(inputCountAfterCommit, ledger.snapshot().inputJournal.size)
+                assertEquals(durable, ledger.snapshot())
+                assertEquals(durable, store.load(accountId))
+                assertTrue(VirtualLedger.replay(durable).valid)
+                assertTrue(ledger.audit().valid)
+            } else {
+                assertTrue("$case pre-commit failure was not classified as integrity failure: $result",
+                    result is LedgerResult.IntegrityFailure || result is MarketEventResult.IntegrityFailure)
+                assertTrue("$case failure did not preserve NotCommitted outcome: ${ledger.persistenceCommitFailure()}",
+                    ledger.persistenceCommitFailure() is LedgerCommitOutcome.NotCommitted)
+                assertTrue(ledger.snapshot().halted)
+                assertEquals(before, durable)
+                assertEquals(before, ledger.snapshot().copy(halted = before.halted))
+                assertTrue(VirtualLedger.replay(durable).valid)
+            }
+            android.util.Log.i("MarketLabFaultMatrix", "PASS operation=$case boundary=$boundary injected=true beforeRevision=${before.commitRevision} afterRevision=${durable.commitRevision} inputSequence=${durable.inputJournal.last().sequence}")
+        } finally {
+            database.close()
+            context.deleteDatabase(name)
+        }
+    }
+
+    private fun prepareOperationScenario(case: String, ledger: VirtualLedger, feed: MatrixSyntheticFeed): OperationScenario {
+        return when (case) {
+            "order-acceptance" -> {
+                val order = openOrder("accept-once", "1200", PositionSide.LONG)
+                OperationScenario(
+                    execute = { it.acceptOrder(order, feed.now, feed.elapsedNanos, feed.now) },
+                    isSuccess = { it is LedgerResult.Accepted },
+                    verify = { before, after ->
+                        assertEquals(1, after.orders.count { it.order.orderId == order.orderId })
+                        assertEquals(OrderStatus.ACCEPTED, after.orders.single { it.order.orderId == order.orderId }.status)
+                        assertEquals(before.nextAcceptanceOrdinal + 1, after.nextAcceptanceOrdinal)
+                        assertTrue(after.inputJournal.last().payload is LedgerInputPayload.OrderSubmitted)
+                    },
+                )
+            }
+            "market-limit-stop-fill" -> {
+                listOf(
+                    openOrder("fill-market", "1000", PositionSide.LONG),
+                    openOrder("fill-limit", "1000", PositionSide.LONG, VirtualOrderKind.LIMIT, "150.010"),
+                    openOrder("fill-stop", "1000", PositionSide.LONG, VirtualOrderKind.STOP, "150.005"),
+                ).forEach { assertTrue(feed.accept(it) is LedgerResult.Accepted) }
+                val update = feed.nextQuote("150.005", "150.007")
+                OperationScenario(
+                    execute = { it.onMarketEvent(update.event, update.at, update.elapsedNanos, update.at) },
+                    isSuccess = { it is MarketEventResult.Applied && it.filledOrderIds.toSet() == setOf("fill-market", "fill-limit", "fill-stop") },
+                    verify = { before, after ->
+                        assertEquals(before.orders.size + 3, after.orders.size)
+                        assertTrue(after.orders.filter { it.order.orderId.startsWith("fill-") }.all { it.status == OrderStatus.FILLED })
+                        val fills = after.entries.filterIsInstance<LedgerEntry.Fill>().drop(before.entries.filterIsInstance<LedgerEntry.Fill>().size)
+                        assertEquals(3, fills.size)
+                        assertTrue(after.inputJournal.last().result is com.yrika819.marketlab.core.virtualledger.LedgerInputResult.MarketEventApplied)
+                    },
+                )
+            }
+            "fifo-partial-close" -> {
+                assertTrue(feed.accept(openOrder("fifo-lot-loss", "1000", PositionSide.LONG)) is LedgerResult.Accepted)
+                feed.publishQuote("150.028", "150.030")
+                assertTrue(feed.accept(openOrder("fifo-lot-profit", "2000", PositionSide.LONG)) is LedgerResult.Accepted)
+                feed.publishQuote("150.010", "150.012")
+                val close = VirtualOrder("fifo-close", feed.pair, OrderAction.CLOSE, PositionSide.LONG, BigDecimal("1500"))
+                assertTrue(feed.accept(close) is LedgerResult.Accepted)
+                val update = feed.nextQuote("150.020", "150.022")
+                OperationScenario(
+                    execute = { it.onMarketEvent(update.event, update.at, update.elapsedNanos, update.at) },
+                    isSuccess = { it is MarketEventResult.Applied && "fifo-close" in it.filledOrderIds },
+                    verify = { before, after ->
+                        val settlements = after.entries.filterIsInstance<LedgerEntry.Settlement>().drop(before.entries.filterIsInstance<LedgerEntry.Settlement>().size)
+                        assertEquals(2, settlements.size)
+                        assertTrue("FIFO case must contain a losing allocation", settlements.any { it.roundedAmount.signum() < 0 })
+                        assertTrue("FIFO case must contain a profitable allocation", settlements.any { it.roundedAmount.signum() > 0 })
+                        val allocations = after.entries.filterIsInstance<LedgerEntry.Allocation>().drop(before.entries.filterIsInstance<LedgerEntry.Allocation>().size)
+                        assertEquals(2, allocations.size)
+                        assertEquals(2, allocations.map { it.lotId }.distinct().size)
+                        assertEquals(BigDecimal("1500"), after.lots.filter { it.side == PositionSide.LONG }.fold(BigDecimal.ZERO) { total, lot -> total.add(lot.remainingQuantity) })
+                        assertEquals(1, after.inputJournal.count { (it.payload as? LedgerInputPayload.SyntheticMarketEvent)?.event == update.event })
+                        val settlementTotal = settlements.fold(BigDecimal.ZERO) { total, entry -> total.add(entry.roundedAmount) }
+                        assertEquals(before.cashBalanceJpy.add(settlementTotal), after.cashBalanceJpy)
+                    },
+                )
+            }
+            "cancel" -> {
+                val order = openOrder("cancel-target", "900", PositionSide.LONG, VirtualOrderKind.LIMIT, "149.000")
+                assertTrue(feed.accept(order) is LedgerResult.Accepted)
+                val cursor = requireNotNull(ledger.currentEventCursor())
+                val command = "cancel-matrix"
+                OperationScenario(
+                    execute = { it.cancelOrder(order.orderId, command, feed.now, cursor) },
+                    isSuccess = { it is LedgerResult.Cancelled },
+                    verify = { before, after ->
+                        assertEquals(OrderStatus.CANCELLED, after.orders.single { it.order.orderId == order.orderId }.status)
+                        assertEquals(before.inputJournal.size + 1, after.inputJournal.size)
+                        assertTrue(after.inputJournal.last().payload is LedgerInputPayload.OrderCancellationRequested)
+                    },
+                )
+            }
+            "expire" -> {
+                val deadlines = listOf(5L, 5L, 7L, 8L)
+                val orders = deadlines.mapIndexed { index, seconds ->
+                    openOrder("expire-$index", "100", PositionSide.LONG, VirtualOrderKind.LIMIT, "149.000", feed.now.plusSeconds(seconds))
+                }
+                orders.forEach { assertTrue(feed.accept(it) is LedgerResult.Accepted) }
+                val cursor = requireNotNull(ledger.currentEventCursor())
+                val target = feed.now.plusSeconds(7)
+                OperationScenario(
+                    execute = { it.advanceVirtualTime("expire-matrix", target, cursor) },
+                    isSuccess = { it is LedgerResult.Expired && it.orderIds.toSet() == setOf("expire-0", "expire-1", "expire-2") },
+                    verify = { _, after ->
+                        assertEquals(3, after.orders.count { it.status == OrderStatus.EXPIRED })
+                        assertEquals(OrderStatus.WORKING, after.orders.single { it.order.orderId == "expire-3" }.status)
+                        assertTrue(after.inputJournal.last().payload is LedgerInputPayload.VirtualTimeAdvanced)
+                    },
+                )
+            }
+            "expire-fill-race" -> {
+                val order = openOrder(
+                    "expire-before-fill",
+                    "1000",
+                    PositionSide.LONG,
+                    VirtualOrderKind.LIMIT,
+                    "150.010",
+                    feed.now.plusSeconds(1),
+                )
+                assertTrue(feed.accept(order) is LedgerResult.Accepted)
+                val update = feed.nextQuote("150.003", "150.005")
+                OperationScenario(
+                    execute = { it.onMarketEvent(update.event, update.at, update.elapsedNanos, update.at) },
+                    isSuccess = { it is MarketEventResult.Applied && it.filledOrderIds.isEmpty() },
+                    verify = { _, after ->
+                        assertEquals(OrderStatus.EXPIRED, after.orders.single { it.order.orderId == order.orderId }.status)
+                        assertTrue(after.entries.none { it is LedgerEntry.Fill && it.orderId == order.orderId })
+                        assertTrue(after.inputJournal.last().result is com.yrika819.marketlab.core.virtualledger.LedgerInputResult.MarketEventApplied)
+                    },
+                )
+            }
+            else -> error("unknown operation fault scenario: $case")
+        }
+    }
+
+    private fun openOrder(
+        id: String,
+        quantity: String,
+        side: PositionSide,
+        kind: VirtualOrderKind = VirtualOrderKind.MARKET,
+        trigger: String? = null,
+        expiresAt: Instant? = null,
+    ) = VirtualOrder(id, CurrencyPair.of("EUR", "JPY"), OrderAction.OPEN, side, BigDecimal(quantity), kind, trigger?.let(::BigDecimal), expiresAt)
+
+    private data class OperationScenario(
+        val execute: (VirtualLedger) -> Any,
+        val isSuccess: (Any) -> Boolean,
+        val verify: (LedgerSnapshot, LedgerSnapshot) -> Unit,
+    )
+
+    private data class FeedUpdate(val event: MarketDataEvent.QuoteReceived, val at: Instant, val elapsedNanos: Long)
+
+    private class CommitFaultPlan {
+        private var boundary: LedgerCommitBoundary? = null
+        private var transactionIndex = 0
+        private var targetTransactionIndex = 1
+        private var armed = false
+        var injected: Boolean = false
+            private set
+
+        fun arm(targetBoundary: LedgerCommitBoundary, transactionIndex: Int = 1) {
+            boundary = targetBoundary
+            targetTransactionIndex = transactionIndex
+            this.transactionIndex = 0
+            injected = false
+            armed = true
+        }
+
+        fun observe(observed: LedgerCommitBoundary) {
+            if (observed == LedgerCommitBoundary.BEFORE_TRANSACTION) transactionIndex += 1
+            if (armed && !injected && transactionIndex == targetTransactionIndex && observed == boundary) {
+                injected = true
+                throw IllegalStateException("injected ${boundary} at transaction $transactionIndex")
+            }
+        }
+    }
+
+    private class ReadOnlyProbeCommitter(
+        private val writableDelegate: LedgerSnapshotCommitter,
+        private val databasePath: String,
+    ) : LedgerSnapshotCommitter {
+        var rejectWritesUsingReadOnlyConnection: Boolean = false
+        var sqliteFailure: SQLiteException? = null
+            private set
+
+        override fun commit(expectedRevision: Long?, snapshot: LedgerSnapshot): LedgerCommitOutcome {
+            if (!rejectWritesUsingReadOnlyConnection) return writableDelegate.commit(expectedRevision, snapshot)
+            val readOnly = SQLiteDatabase.openDatabase(databasePath, null, SQLiteDatabase.OPEN_READONLY)
+            try {
+                readOnly.beginTransaction()
+                readOnly.execSQL(
+                    "UPDATE ledger_checkpoint SET revision = revision WHERE accountId = ?",
+                    arrayOf(snapshot.accountId),
+                )
+                readOnly.setTransactionSuccessful()
+                return LedgerCommitOutcome.NotCommitted("read-only SQLite connection unexpectedly accepted a write")
+            } catch (failure: SQLiteException) {
+                sqliteFailure = failure
+                return LedgerCommitOutcome.NotCommitted("read-only SQLite connection rejected commit: ${failure.message}")
+            } finally {
+                if (readOnly.inTransaction()) runCatching { readOnly.endTransaction() }
+                readOnly.close()
+            }
+        }
+    }
+
+    private class MatrixSyntheticFeed(
+        private var ledger: VirtualLedger?,
+        val pair: CurrencyPair,
+        session: String,
+    ) {
+        private val source = QuoteSource.Synthetic(session, 83L)
+        private val sessionId = session
+        private var ordinal = 0L
+        private var sequence = 0L
+        var elapsedNanos = 0L
+            private set
+        var now = Instant.parse("2026-07-01T00:00:00Z")
+            private set
+
+        fun attach(value: VirtualLedger) { ledger = value }
+
+        private fun apply(event: MarketDataEvent, at: Instant, elapsed: Long = elapsedNanos) {
+            val result = requireNotNull(ledger).onMarketEvent(event, at, elapsed, at)
+            assertTrue("synthetic setup event not applied: $result", result is MarketEventResult.Applied)
+        }
+
+        fun connectAndQuote(bid: String, ask: String) {
+            apply(MarketDataEvent.ConnectionChanged(ConnectionState.CONNECTING, source, pair, sessionId, ordinal++, now, elapsedNanos), now)
+            tick()
+            apply(MarketDataEvent.ConnectionChanged(ConnectionState.CONNECTED_NO_DATA, source, pair, sessionId, ordinal++, now, elapsedNanos), now)
+            tick()
+            apply(MarketDataEvent.MarketStatusChanged(MarketStatus.OPEN, source, pair, sessionId, ordinal++, now, elapsedNanos), now)
+            tick()
+            apply(MarketDataEvent.ConnectionChanged(ConnectionState.CONNECTED, source, pair, sessionId, ordinal++, now, elapsedNanos), now)
+            publishQuote(bid, ask)
+        }
+
+        fun accept(order: VirtualOrder): LedgerResult = requireNotNull(ledger).acceptOrder(order, now, elapsedNanos, now)
+
+        fun publishQuote(bid: String, ask: String) {
+            val update = nextQuote(bid, ask)
+            apply(update.event, update.at, update.elapsedNanos)
+        }
+
+        fun nextQuote(bid: String, ask: String): FeedUpdate {
+            tick()
+            val quote = MarketQuote.create(
+                pair, BigDecimal(bid), BigDecimal(ask), now, now, elapsedNanos, source,
+                sequence = ++sequence, marketStatus = MarketStatus.OPEN, priceIncrement = BigDecimal("0.001"),
+                generatedAt = now, sessionId = sessionId, eventOrdinal = ordinal++,
+            )
+            return FeedUpdate(MarketDataEvent.QuoteReceived(quote), now, elapsedNanos)
+        }
+
+        private fun tick() {
+            now = now.plusSeconds(1)
+            elapsedNanos += 1_000_000_000L
         }
     }
 }
