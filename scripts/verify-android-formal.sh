@@ -81,6 +81,18 @@ PY
     app_id='com.yrika819.marketlab'
     process_log='app/build/formal-diagnostics/process-recovery.txt'
     : > "$process_log"
+    test_apk="$(find app/build/outputs/apk -type f -name '*androidTest*.apk' -print -quit)"
+    [[ -f app/build/outputs/apk/debug/app-debug.apk && -f "$test_apk" ]] || {
+      echo 'Debug app or instrumentation APK is missing after connectedDebugAndroidTest' | tee -a "$process_log"
+      exit 1
+    }
+    adb install -r app/build/outputs/apk/debug/app-debug.apk | tee -a "$process_log"
+    adb install -r "$test_apk" | tee -a "$process_log"
+    adb shell pm list instrumentation | tee app/build/formal-diagnostics/instrumentation-components.txt
+    grep -Fq "$runner" app/build/formal-diagnostics/instrumentation-components.txt || {
+      echo "Instrumentation runner $runner is not registered after APK installation" | tee -a "$process_log"
+      exit 1
+    }
     run_process_stage() {
       local method="$1" stage="$2" output="$3"
       echo "=== process recovery stage: $stage ===" | tee -a "$process_log"
