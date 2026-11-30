@@ -312,7 +312,11 @@ class VirtualLedgerProcessRecoveryInstrumentedTest {
         return stat.substring(closeParen + 1).trim().split(Regex("\\s+"))[19]
     }
 
-    private fun bootId(): String = File("/proc/sys/kernel/random/boot_id").readText().trim()
+    private fun bootId(): String = requireNotNull(
+        InstrumentationRegistry.getArguments().getString("marketlab_boot_id")
+    ) { "host did not provide the observed emulator boot identity" }.also {
+        require(it.isNotBlank()) { "host provided an empty emulator boot identity" }
+    }
 
     private fun database(name: String) = Room.databaseBuilder(targetContext, VirtualLedgerDatabase::class.java, "$name.db")
         .allowMainThreadQueries()

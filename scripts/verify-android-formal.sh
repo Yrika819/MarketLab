@@ -143,6 +143,7 @@ PY
       timeout --signal=TERM --kill-after=5s 180 "${adb_cmd[@]}" shell am instrument -w -r \
         -e class "$test_class#$method" -e marketlab_process_stage "$argument_stage" \
         -e marketlab_formal_run_id "$run_id" -e marketlab_api_level "$api" \
+        -e marketlab_boot_id "$initial_boot_id" \
         -e marketlab_github_run_id "${GITHUB_RUN_ID:-local}" -e marketlab_run_attempt "${GITHUB_RUN_ATTEMPT:-1}" -e marketlab_head_sha "$head_sha" \
         "$runner" > "$output" 2>&1
       local status=$?
@@ -169,6 +170,7 @@ PY
     timeout --signal=TERM --kill-after=5s 180 "${adb_cmd[@]}" shell am instrument -w -r \
       -e class "$test_class#pauseAfterRecoveryStartForHostProcessTermination" \
       -e marketlab_process_stage interrupt -e marketlab_formal_run_id "$run_id" -e marketlab_api_level "$api" \
+      -e marketlab_boot_id "$initial_boot_id" \
       -e marketlab_github_run_id "${GITHUB_RUN_ID:-local}" -e marketlab_run_attempt "${GITHUB_RUN_ATTEMPT:-1}" -e marketlab_head_sha "$head_sha" \
       "$runner" > "$interrupt_output" 2>&1 &
     host_pid=$!
