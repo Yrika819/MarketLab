@@ -133,7 +133,8 @@ PY
       python3 scripts/formal_android_evidence.py append-stage "$summary" "$context" "$1" "$2" --host-json '{"serial":"'"$serial"'"}'
     }
     run_stage() {
-      local method="$1" argument_stage="$2" marker_stage="$3" expected_account="$4" output="$diagnostics/stage-${argument_stage}-api${api}.txt"
+      local method="$1" argument_stage="$2" marker_stage="$3" expected_account="$4"
+      local output="$diagnostics/stage-${argument_stage}-api${api}.txt"
       printf 'stage_start stage=%s method=%s\n' "$argument_stage" "$method" >> "$diagnostics/host-api${api}.txt"
       wait_online
       verify_packages
