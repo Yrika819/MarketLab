@@ -23,6 +23,27 @@ enum class VirtualOrderKind { MARKET, LIMIT, STOP }
 enum class OrderStatus { ACCEPTED, WORKING, TRIGGERED, FILLED, CANCELLED, EXPIRED, REJECTED }
 enum class ExecutionPriceSide { BID, ASK }
 
+/** Full causal position in one ledger execution, including reconnect generation. */
+data class LedgerEventCursor(
+    val source: QuoteSource.Synthetic,
+    val pair: CurrencyPair,
+    val sessionId: String,
+    val eventOrdinal: Long,
+    val executionGeneration: Long,
+) {
+    init {
+        require(sessionId.isNotBlank())
+        require(eventOrdinal >= 0)
+        require(executionGeneration > 0)
+    }
+
+    fun fingerprint(): String = listOf(
+        source.scenarioId.length.toString() + "#" + source.scenarioId,
+        source.seed.toString(), pair.code, sessionId.length.toString() + "#" + sessionId,
+        eventOrdinal.toString(), executionGeneration.toString(),
+    ).joinToString("|")
+}
+
 data class VirtualOrder(
     val orderId: String,
     val pair: CurrencyPair,
@@ -92,7 +113,8 @@ data class AcceptedOrder(
     val acceptedAt: Instant,
     val acceptedElapsedNanos: Long,
     /** Last market event observed in the same synchronized ledger operation as this acceptance. */
-    val acceptedAfterEventOrdinal: Long,
+    val acceptedCursor: LedgerEventCursor,
+    val acceptedVirtualAt: Instant,
     /** Monotone ledger-local acceptance order; never derived from the caller's ID. */
     val acceptanceOrdinal: Long,
     val kind: VirtualOrderKind,
@@ -118,7 +140,8 @@ sealed interface LedgerEntry {
         val quantity: BigDecimal,
         val acceptedAt: Instant,
         val acceptedElapsedNanos: Long,
-        val acceptedAfterEventOrdinal: Long,
+        val acceptedCursor: LedgerEventCursor,
+        val acceptedVirtualAt: Instant,
         val acceptanceOrdinal: Long,
         val kind: VirtualOrderKind,
         val triggerPrice: BigDecimal?,
@@ -134,6 +157,10 @@ sealed interface LedgerEntry {
         override val eventId: String,
         override val orderId: String,
         val reason: String,
+        val sourceEventId: String? = null,
+        val commandId: String? = null,
+        val virtualAt: Instant? = null,
+        val cursor: LedgerEventCursor? = null,
         override val balanceBefore: BigDecimal,
         override val balanceAfter: BigDecimal,
     ) : LedgerEntry
@@ -145,7 +172,7 @@ sealed interface LedgerEntry {
         val sourceEventId: String?,
         val commandId: String?,
         val virtualAt: Instant?,
-        val eventCursor: Long?,
+        val cursor: LedgerEventCursor?,
         override val balanceBefore: BigDecimal,
         override val balanceAfter: BigDecimal,
     ) : LedgerEntry
@@ -159,6 +186,7 @@ sealed interface LedgerEntry {
         val sourceEventId: String?,
         val commandId: String?,
         val virtualAt: Instant?,
+        val cursor: LedgerEventCursor? = null,
         override val balanceBefore: BigDecimal,
         override val balanceAfter: BigDecimal,
     ) : LedgerEntry
@@ -170,6 +198,8 @@ sealed interface LedgerEntry {
         val observedTriggerPrice: BigDecimal,
         val priceSide: ExecutionPriceSide,
         val quote: SyntheticQuoteIdentity,
+        val virtualAt: Instant,
+        val cursor: LedgerEventCursor,
         override val balanceBefore: BigDecimal,
         override val balanceAfter: BigDecimal,
     ) : LedgerEntry
@@ -179,7 +209,7 @@ sealed interface LedgerEntry {
         override val orderId: String,
         val expiresAt: Instant,
         val virtualAt: Instant,
-        val eventCursor: Long,
+        val cursor: LedgerEventCursor,
         val reason: String,
         val sourceEventId: String?,
         val commandId: String?,
@@ -192,7 +222,7 @@ sealed interface LedgerEntry {
         override val orderId: String = "",
         val commandId: String,
         val virtualAt: Instant,
-        val eventCursor: Long,
+        val cursor: LedgerEventCursor,
         override val balanceBefore: BigDecimal,
         override val balanceAfter: BigDecimal,
     ) : LedgerEntry
@@ -207,6 +237,8 @@ sealed interface LedgerEntry {
         val price: BigDecimal,
         val priceSide: ExecutionPriceSide,
         val quote: SyntheticQuoteIdentity,
+        val virtualAt: Instant,
+        val cursor: LedgerEventCursor,
         val policyVersion: String,
         override val balanceBefore: BigDecimal,
         override val balanceAfter: BigDecimal,

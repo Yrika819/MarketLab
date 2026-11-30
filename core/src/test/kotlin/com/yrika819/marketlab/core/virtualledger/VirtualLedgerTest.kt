@@ -32,8 +32,12 @@ class VirtualLedgerTest {
             quote("149.999", "150.001")
         }
 
-        fun accept(order: VirtualOrder, at: Instant = marketTime, elapsedNanos: Long = elapsed) =
-            ledger.acceptOrder(order, at, elapsedNanos)
+        fun accept(
+            order: VirtualOrder,
+            at: Instant = marketTime,
+            elapsedNanos: Long = elapsed,
+            virtualAt: Instant = at,
+        ) = ledger.acceptOrder(order, at, elapsedNanos, virtualAt)
 
         fun quote(bid: String, ask: String, at: Instant = marketTime, sessionId: String = session): MarketEventResult {
             ordinal += 1
@@ -56,17 +60,17 @@ class VirtualLedgerTest {
             )
             lastQuote = quote
             quoteHistory += quote
-            return ledger.onMarketEvent(MarketDataEvent.QuoteReceived(quote), at, elapsed)
+            return ledger.onMarketEvent(MarketDataEvent.QuoteReceived(quote), at, elapsed, at)
         }
 
         fun replayLastQuote(): MarketEventResult {
             val quote = requireNotNull(lastQuote)
-            return ledger.onMarketEvent(MarketDataEvent.QuoteReceived(quote), quote.receivedAt, quote.receivedElapsedNanos)
+            return ledger.onMarketEvent(MarketDataEvent.QuoteReceived(quote), quote.receivedAt, quote.receivedElapsedNanos, quote.marketTime ?: quote.receivedAt)
         }
 
         fun replayQuote(index: Int): MarketEventResult {
             val quote = quoteHistory[index]
-            return ledger.onMarketEvent(MarketDataEvent.QuoteReceived(quote), quote.receivedAt, quote.receivedElapsedNanos)
+            return ledger.onMarketEvent(MarketDataEvent.QuoteReceived(quote), quote.receivedAt, quote.receivedElapsedNanos, quote.marketTime ?: quote.receivedAt)
         }
 
         fun gap(reason: GapReason = GapReason.MISSING_UPDATE): MarketEventResult {
@@ -76,6 +80,7 @@ class VirtualLedgerTest {
                 MarketDataEvent.Gap(source, pair, session, ordinal, marketTime, elapsed, reason),
                 marketTime,
                 elapsed,
+                marketTime,
             )
         }
 
@@ -86,6 +91,7 @@ class VirtualLedgerTest {
                 MarketDataEvent.MarketStatusChanged(status, source, pair, sessionId, ordinal, marketTime, elapsed),
                 marketTime,
                 elapsed,
+                marketTime,
             )
         }
 
@@ -97,11 +103,13 @@ class VirtualLedgerTest {
                 MarketDataEvent.ConnectionChanged(state, source, pair, sessionId, ordinal, marketTime, elapsed),
                 marketTime,
                 elapsed,
+                marketTime,
             )
         }
 
         fun currentElapsed() = elapsed
         fun currentOrdinal() = ordinal
+        fun currentCursor() = requireNotNull(ledger.currentEventCursor())
     }
 
     @Test
@@ -230,12 +238,12 @@ class VirtualLedgerTest {
     fun quoteMustBeAfterAcceptedEventAndMonotonicReceiptEvenAtSameWallTime() {
         val h = Harness()
         val accepted = h.accept(open("causal", "1", PositionSide.LONG)) as LedgerResult.Accepted
-        assertEquals(h.currentOrdinal(), accepted.order.acceptedAfterEventOrdinal)
+        assertEquals(h.currentOrdinal(), accepted.order.acceptedCursor.eventOrdinal)
         val filled = applied(h.quote("150.001", "150.003"))
         assertEquals(listOf("causal"), filled.filledOrderIds)
         val quote = h.ledger.snapshot().entries.filterIsInstance<LedgerEntry.Fill>().single().quote
         assertEquals(h.marketTime, quote.marketTime)
-        assertTrue(quote.eventOrdinal > accepted.order.acceptedAfterEventOrdinal)
+        assertTrue(quote.eventOrdinal > accepted.order.acceptedCursor.eventOrdinal)
         assertTrue(quote.receivedElapsedNanos > accepted.order.acceptedElapsedNanos)
     }
 
@@ -251,7 +259,7 @@ class VirtualLedgerTest {
             source = h.source, sequence = 2, sessionId = h.session, eventOrdinal = nextOrdinal,
             marketStatus = MarketStatus.OPEN, priceIncrement = bd("0.001"),
         )
-        assertTrue(h.ledger.onMarketEvent(MarketDataEvent.QuoteReceived(future), h.marketTime, elapsed) is MarketEventResult.Rejected)
+        assertTrue(h.ledger.onMarketEvent(MarketDataEvent.QuoteReceived(future), h.marketTime, elapsed, h.marketTime) is MarketEventResult.Rejected)
 
         val wrongIncrement = MarketQuote.create(
             pair = h.pair, bid = bd("150.00"), ask = bd("150.01"), marketTime = h.marketTime,
@@ -259,7 +267,7 @@ class VirtualLedgerTest {
             source = h.source, sequence = 2, sessionId = h.session, eventOrdinal = nextOrdinal,
             marketStatus = MarketStatus.OPEN, priceIncrement = bd("0.01"),
         )
-        assertTrue(h.ledger.onMarketEvent(MarketDataEvent.QuoteReceived(wrongIncrement), h.marketTime, elapsed) is MarketEventResult.Rejected)
+        assertTrue(h.ledger.onMarketEvent(MarketDataEvent.QuoteReceived(wrongIncrement), h.marketTime, elapsed, h.marketTime) is MarketEventResult.Rejected)
         assertTrue(h.accept(open("clock-regressed", "1", PositionSide.LONG), h.marketTime, h.currentElapsed() - 1) is LedgerResult.Rejected)
         assertEquals(listOf("valid-after-invalid"), applied(h.quote("150.001", "150.003")).filledOrderIds)
     }
@@ -280,7 +288,7 @@ class VirtualLedgerTest {
             marketStatus = MarketStatus.OPEN, priceIncrement = bd("0.001"),
         )
         val rejected = h.ledger.onMarketEvent(
-            MarketDataEvent.QuoteReceived(unknown), h.marketTime, h.currentElapsed() + 1,
+            MarketDataEvent.QuoteReceived(unknown), h.marketTime, h.currentElapsed() + 1, h.marketTime,
         )
         assertTrue(rejected is MarketEventResult.Rejected)
         assertEquals(beforeReplay, h.ledger.snapshot())
@@ -299,7 +307,7 @@ class VirtualLedgerTest {
             source = h.source, sequence = 2, sessionId = h.session, eventOrdinal = h.currentOrdinal(),
             marketStatus = MarketStatus.OPEN, priceIncrement = bd("0.001"),
         )
-        assertTrue(h.ledger.onMarketEvent(MarketDataEvent.QuoteReceived(changed), h.marketTime, h.currentElapsed()) is MarketEventResult.IntegrityFailure)
+        assertTrue(h.ledger.onMarketEvent(MarketDataEvent.QuoteReceived(changed), h.marketTime, h.currentElapsed(), h.marketTime) is MarketEventResult.IntegrityFailure)
         val after = h.ledger.snapshot()
         assertTrue(after.halted)
         assertEquals(before.cashBalanceJpy, after.cashBalanceJpy)
@@ -366,7 +374,7 @@ class VirtualLedgerTest {
             source = h.source, sequence = 50, sessionId = "session-1", eventOrdinal = 99,
             marketStatus = MarketStatus.OPEN, priceIncrement = bd("0.001"),
         )
-        assertTrue(h.ledger.onMarketEvent(MarketDataEvent.QuoteReceived(old), h.marketTime, h.currentElapsed() + 1) is MarketEventResult.Ignored)
+        assertTrue(h.ledger.onMarketEvent(MarketDataEvent.QuoteReceived(old), h.marketTime, h.currentElapsed() + 1, h.marketTime) is MarketEventResult.Ignored)
         assertEquals(before.cashBalanceJpy, h.ledger.snapshot().cashBalanceJpy)
         assertEquals(before.lots, h.ledger.snapshot().lots)
     }
@@ -420,7 +428,7 @@ class VirtualLedgerTest {
             source = QuoteSource.PublicProvider("never-connected"), sequence = 1, sessionId = h.session,
             eventOrdinal = h.currentOrdinal() + 1, marketStatus = MarketStatus.OPEN, priceIncrement = bd("0.001"),
         )
-        assertTrue(h.ledger.onMarketEvent(MarketDataEvent.QuoteReceived(publicQuote), h.marketTime, h.currentElapsed() + 1) is MarketEventResult.Ignored)
+        assertTrue(h.ledger.onMarketEvent(MarketDataEvent.QuoteReceived(publicQuote), h.marketTime, h.currentElapsed() + 1, h.marketTime) is MarketEventResult.Ignored)
         assertEquals(before.cashBalanceJpy, h.ledger.snapshot().cashBalanceJpy)
         assertEquals(before.entries, h.ledger.snapshot().entries)
     }
@@ -507,17 +515,17 @@ class VirtualLedgerTest {
             ConnectionState.DISCONNECTED, h.source, h.pair, h.session, ordinal,
             h.marketTime.plusSeconds(1), elapsed,
         )
-        assertTrue(h.ledger.onMarketEvent(future, h.marketTime, elapsed) is MarketEventResult.Rejected)
+        assertTrue(h.ledger.onMarketEvent(future, h.marketTime, elapsed, h.marketTime) is MarketEventResult.Rejected)
         val reversed = MarketDataEvent.MarketStatusChanged(
             MarketStatus.CLOSED, h.source, h.pair, h.session, ordinal,
             h.marketTime.minusSeconds(1), elapsed,
         )
-        assertTrue(h.ledger.onMarketEvent(reversed, h.marketTime, elapsed) is MarketEventResult.Rejected)
+        assertTrue(h.ledger.onMarketEvent(reversed, h.marketTime, elapsed, h.marketTime) is MarketEventResult.Rejected)
         val clockReversed = MarketDataEvent.AvailabilityChanged(
             h.source, h.pair, h.session, ordinal, QuoteAvailability.DATA_UNAVAILABLE,
             h.marketTime, h.currentElapsed() - 1,
         )
-        assertTrue(h.ledger.onMarketEvent(clockReversed, h.marketTime, h.currentElapsed()) is MarketEventResult.Rejected)
+        assertTrue(h.ledger.onMarketEvent(clockReversed, h.marketTime, h.currentElapsed(), h.marketTime) is MarketEventResult.Rejected)
         assertTrue(applied(h.quote("150.001", "150.003")).filledOrderIds.isEmpty())
         assertTrue(h.accept(open("valid-follow-up", "1", PositionSide.LONG)) is LedgerResult.Accepted)
     }
@@ -533,8 +541,8 @@ class VirtualLedgerTest {
             ConnectionState.CONNECTING, h.source, h.pair, "session-1", 10_000,
             h.marketTime, h.currentElapsed() + 1,
         )
-        assertTrue(h.ledger.onMarketEvent(delayed, h.marketTime, h.currentElapsed() + 1) is MarketEventResult.Rejected)
-        assertTrue(h.ledger.acceptOrder(open("session-2-order", "1", PositionSide.LONG), h.marketTime, h.currentElapsed()) is LedgerResult.Rejected)
+        assertTrue(h.ledger.onMarketEvent(delayed, h.marketTime, h.currentElapsed() + 1, h.marketTime) is MarketEventResult.Rejected)
+        assertTrue(h.ledger.acceptOrder(open("session-2-order", "1", PositionSide.LONG), h.marketTime, h.currentElapsed(), h.marketTime) is LedgerResult.Rejected)
     }
 
     @Test
@@ -672,7 +680,7 @@ class VirtualLedgerTest {
     fun cancellationIsSerializedIdempotentAndPreventsLaterFill() {
         val h = Harness()
         assertTrue(h.accept(open("cancel-limit", "1", PositionSide.LONG, VirtualOrderKind.LIMIT, "149.990")) is LedgerResult.Accepted)
-        val cursor = h.currentOrdinal()
+        val cursor = h.currentCursor()
         val cancelled = h.ledger.cancelOrder("cancel-limit", "cancel-command-1", h.marketTime, cursor)
         assertEquals(LedgerResult.Cancelled("cancel-limit"), cancelled)
         assertEquals(LedgerResult.Cancelled("cancel-limit", idempotentReplay = true), h.ledger.cancelOrder("cancel-limit", "cancel-command-1", h.marketTime, cursor))
@@ -686,14 +694,14 @@ class VirtualLedgerTest {
     fun cancellationAfterQuoteFillAndStaleCursorCannotRewriteOutcome() {
         val filled = Harness()
         assertTrue(filled.accept(open("filled-limit", "1", PositionSide.LONG, VirtualOrderKind.LIMIT, "150.010")) is LedgerResult.Accepted)
-        val cursor = filled.currentOrdinal()
+        val cursor = filled.currentCursor()
         assertEquals(listOf("filled-limit"), applied(filled.quote("150.001", "150.003")).filledOrderIds)
         assertTrue(filled.ledger.cancelOrder("filled-limit", "too-late", filled.marketTime, cursor) is LedgerResult.Rejected)
         assertEquals(0, filled.ledger.snapshot().entries.filterIsInstance<LedgerEntry.OrderCancelled>().size)
 
         val stale = Harness()
         assertTrue(stale.accept(open("stale-cancel", "1", PositionSide.LONG, VirtualOrderKind.LIMIT, "149.990")) is LedgerResult.Accepted)
-        val oldCursor = stale.currentOrdinal()
+        val oldCursor = stale.currentCursor()
         applied(stale.quote("149.998", "150.002"))
         assertTrue(stale.ledger.cancelOrder("stale-cancel", "stale-cursor", stale.marketTime, oldCursor) is LedgerResult.Rejected)
         assertEquals(OrderStatus.WORKING, stale.ledger.snapshot().orders.single().status)
@@ -718,7 +726,7 @@ class VirtualLedgerTest {
         val expiry = h.marketTime.plusSeconds(5)
         assertTrue(h.accept(open("expire-z", "1", PositionSide.LONG, VirtualOrderKind.STOP, "151.000", expiry)) is LedgerResult.Accepted)
         assertTrue(h.accept(open("expire-a", "1", PositionSide.LONG, VirtualOrderKind.LIMIT, "149.000", expiry.plusSeconds(1))) is LedgerResult.Accepted)
-        val cursor = h.currentOrdinal()
+        val cursor = h.currentCursor()
         assertEquals(LedgerResult.Expired(emptyList()), h.ledger.advanceVirtualTime("advance-before", expiry.minusNanos(1), cursor))
         assertTrue(h.ledger.snapshot().orders.all { it.status == OrderStatus.WORKING })
         val first = h.ledger.advanceVirtualTime("advance-command", expiry, cursor)
@@ -795,6 +803,203 @@ class VirtualLedgerTest {
         assertEquals(first.ledger.snapshot(), second.ledger.snapshot())
         assertEquals(bd("1001"), first.ledger.snapshot().cashBalanceJpy)
         assertEquals(first.ledger.snapshot().entries.map { it.eventId }.distinct().size, first.ledger.snapshot().entries.size)
+    }
+
+    @Test
+    fun virtualTimeIsIndependentAndAcceptanceAdvancesTimeAtomically() {
+        val h = Harness()
+        val expiry = h.marketTime.plusSeconds(5)
+        assertTrue(h.accept(open("time-expiring", "1", PositionSide.LONG, VirtualOrderKind.LIMIT, "149.000", expiry)) is LedgerResult.Accepted)
+
+        val beforeRegressedAcceptance = h.ledger.snapshot()
+        assertTrue(h.accept(open("time-regressed", "1", PositionSide.LONG), virtualAt = h.marketTime.minusNanos(1)) is LedgerResult.Rejected)
+        assertEquals(beforeRegressedAcceptance, h.ledger.snapshot())
+
+        val acceptedAt = h.marketTime.plusSeconds(1)
+        val acceptedElapsed = h.currentElapsed() + 1
+        val advanced = h.ledger.acceptOrder(
+            open("time-advance", "1", PositionSide.LONG), acceptedAt, acceptedElapsed,
+            h.marketTime.plusSeconds(10),
+        )
+        assertTrue(advanced is LedgerResult.Accepted)
+        assertEquals(OrderStatus.EXPIRED, h.ledger.snapshot().orders.single { it.order.orderId == "time-expiring" }.status)
+        assertEquals(h.marketTime.plusSeconds(10), h.ledger.snapshot().entries.filterIsInstance<LedgerEntry.OrderExpired>().single().virtualAt)
+
+        val beforeRejectedCancel = h.ledger.snapshot()
+        assertTrue(h.ledger.cancelOrder("missing", "reject-without-partial", h.marketTime.plusSeconds(30), h.currentCursor()) is LedgerResult.Rejected)
+        assertEquals(beforeRejectedCancel, h.ledger.snapshot())
+        assertTrue(h.ledger.cancelOrder("time-advance", "regressed-command", h.marketTime.plusSeconds(9), h.currentCursor()) is LedgerResult.Rejected)
+        assertEquals(beforeRejectedCancel, h.ledger.snapshot())
+    }
+
+    @Test
+    fun delayedSyntheticQuoteUsesDistinctMarketReceiveAndSimulationClocks() {
+        val h = Harness()
+        val acceptedAt = h.marketTime.plusSeconds(1)
+        val acceptedElapsed = h.currentElapsed() + 1
+        assertTrue(h.accept(open("delayed-quote", "1", PositionSide.LONG), acceptedAt, acceptedElapsed, acceptedAt) is LedgerResult.Accepted)
+
+        val delayed = MarketQuote.create(
+            pair = h.pair,
+            bid = bd("150.001"), ask = bd("150.003"),
+            marketTime = h.marketTime.plusMillis(500),
+            generatedAt = h.marketTime.plusMillis(1500),
+            receivedAt = h.marketTime.plusSeconds(2),
+            receivedElapsedNanos = acceptedElapsed + 1,
+            source = h.source,
+            sequence = 99,
+            sessionId = h.session,
+            eventOrdinal = h.currentOrdinal() + 1,
+            marketStatus = MarketStatus.OPEN,
+            priceIncrement = h.priceIncrement,
+        )
+        val applied = h.ledger.onMarketEvent(
+            MarketDataEvent.QuoteReceived(delayed), delayed.receivedAt, delayed.receivedElapsedNanos,
+            h.marketTime.plusSeconds(2),
+        )
+        assertEquals(listOf("delayed-quote"), (applied as MarketEventResult.Applied).filledOrderIds)
+        assertTrue(h.ledger.audit().valid)
+    }
+
+    @Test
+    fun fullCursorRejectsPriorSessionWhenOrdinalIsReused() {
+        val h = Harness()
+        assertTrue(h.accept(open("old-session-order", "1", PositionSide.LONG, VirtualOrderKind.LIMIT, "149.000")) is LedgerResult.Accepted)
+        val oldCursor = h.currentCursor()
+
+        h.connection(ConnectionState.DISCONNECTED)
+        h.connection(ConnectionState.CONNECTING, "session-2")
+        h.connection(ConnectionState.CONNECTED_NO_DATA, "session-2")
+        h.marketStatus(MarketStatus.OPEN, "session-2")
+        h.connection(ConnectionState.CONNECTED, "session-2")
+        h.quote("149.999", "150.001", sessionId = "session-2")
+        val currentCursor = h.currentCursor()
+        assertEquals(oldCursor.eventOrdinal, currentCursor.eventOrdinal)
+        assertNotEquals(oldCursor.sessionId, currentCursor.sessionId)
+        assertNotEquals(oldCursor.executionGeneration, currentCursor.executionGeneration)
+
+        assertTrue(h.accept(open("new-session-order", "1", PositionSide.LONG, VirtualOrderKind.LIMIT, "149.000")) is LedgerResult.Accepted)
+        val beforeOldOrderReplay = h.ledger.snapshot()
+        assertTrue(h.accept(open("old-session-order", "1", PositionSide.LONG, VirtualOrderKind.LIMIT, "149.000")) is LedgerResult.Rejected)
+        assertEquals(beforeOldOrderReplay, h.ledger.snapshot())
+        assertTrue(h.ledger.cancelOrder("new-session-order", "old-session-cancel", h.marketTime, oldCursor) is LedgerResult.Rejected)
+        assertTrue(h.ledger.advanceVirtualTime("old-session-time", h.marketTime.plusSeconds(1), oldCursor) is LedgerResult.Rejected)
+        assertEquals(LedgerResult.Cancelled("new-session-order"), h.ledger.cancelOrder("new-session-order", "current-session-cancel", h.marketTime, currentCursor))
+        assertTrue(h.ledger.audit().valid)
+    }
+
+    @Test
+    fun auditorRejectsExitPnlAndQuoteTamperingAndMissingOrRepeatedRecords() {
+        val h = Harness()
+        assertTrue(h.accept(open("audit-open-strong", "500", PositionSide.LONG)) is LedgerResult.Accepted)
+        applied(h.quote("150.001", "150.003"))
+        assertTrue(h.accept(close("audit-close-strong", "500", PositionSide.LONG)) is LedgerResult.Accepted)
+        applied(h.quote("150.004", "150.006"))
+        val snapshot = h.ledger.snapshot()
+        val valid = snapshot.entries.toMutableList()
+        val allocationIndex = valid.indexOfFirst { it is LedgerEntry.Allocation }
+        val allocation = valid[allocationIndex] as LedgerEntry.Allocation
+        val settlementIndex = valid.indexOfFirst { it is LedgerEntry.Settlement }
+        val settlement = valid[settlementIndex] as LedgerEntry.Settlement
+
+        fun audit(entries: List<LedgerEntry>) = LedgerAuditor.reconstruct(
+            snapshot.initialCashJpy, entries, snapshot.cashBalanceJpy, snapshot.lots,
+            snapshot.orders.associateBy { it.order.orderId },
+        )
+        val changedExit = valid.toMutableList().also { it[allocationIndex] = allocation.copy(exitPrice = bd("150.005")) }
+        assertFalse(audit(changedExit).valid)
+
+        val changedExitAndPnl = valid.toMutableList().also {
+            it[allocationIndex] = allocation.copy(exitPrice = bd("150.005"), unroundedProfitLoss = bd("2.000"))
+        }
+        assertFalse(audit(changedExitAndPnl).valid)
+
+        val changedQuoteContents = valid.toMutableList().also {
+            it[allocationIndex] = allocation.copy(quote = allocation.quote.copy(bid = bd("150.005")))
+            it[settlementIndex] = settlement.copy(quote = settlement.quote.copy(receivedAt = settlement.quote.receivedAt.plusNanos(1)))
+        }
+        assertFalse(audit(changedQuoteContents).valid)
+        assertFalse(audit(valid.filterIndexed { index, _ -> index != allocationIndex }).valid)
+        assertFalse(audit(valid + allocation.copy(eventId = "allocation-duplicate-with-new-id")).valid)
+        assertFalse(audit(valid.filterIndexed { index, _ -> index != settlementIndex }).valid)
+        assertFalse(audit(valid + settlement.copy(eventId = "settlement-duplicate-with-new-id")).valid)
+    }
+
+    @Test
+    fun auditorRequiresMatchingStateEvidenceForTriggerCancelExpireAndReject() {
+        fun audit(snapshot: LedgerSnapshot, entries: List<LedgerEntry>) = LedgerAuditor.reconstruct(
+            snapshot.initialCashJpy, entries, snapshot.cashBalanceJpy, snapshot.lots,
+            snapshot.orders.associateBy { it.order.orderId },
+        )
+
+        val cancelled = Harness()
+        assertTrue(cancelled.accept(open("evidence-cancel", "1", PositionSide.LONG, VirtualOrderKind.LIMIT, "149.000")) is LedgerResult.Accepted)
+        cancelled.ledger.cancelOrder("evidence-cancel", "evidence-cancel-command", cancelled.marketTime, cancelled.currentCursor())
+        val cancelledSnapshot = cancelled.ledger.snapshot()
+        assertFalse(audit(cancelledSnapshot, cancelledSnapshot.entries.filterNot { it is LedgerEntry.OrderCancelled }).valid)
+
+        val expired = Harness()
+        val expiry = expired.marketTime.plusSeconds(5)
+        assertTrue(expired.accept(open("evidence-expire", "1", PositionSide.LONG, VirtualOrderKind.LIMIT, "149.000", expiry)) is LedgerResult.Accepted)
+        expired.ledger.advanceVirtualTime("evidence-expire-command", expiry, expired.currentCursor())
+        val expiredSnapshot = expired.ledger.snapshot()
+        assertFalse(audit(expiredSnapshot, expiredSnapshot.entries.filterNot { it is LedgerEntry.OrderExpired }).valid)
+
+        val triggered = Harness()
+        assertTrue(triggered.accept(open("evidence-trigger", "1", PositionSide.LONG, VirtualOrderKind.STOP, "150.010")) is LedgerResult.Accepted)
+        applied(triggered.quote("150.011", "150.012"))
+        val triggeredSnapshot = triggered.ledger.snapshot()
+        assertFalse(audit(triggeredSnapshot, triggeredSnapshot.entries.filterNot { it is LedgerEntry.OrderTriggered }).valid)
+
+        val rejected = Harness()
+        assertTrue(rejected.accept(open("evidence-position", "1", PositionSide.LONG)) is LedgerResult.Accepted)
+        applied(rejected.quote("150.001", "150.003"))
+        assertTrue(rejected.accept(close("evidence-close-a", "1", PositionSide.LONG, VirtualOrderKind.LIMIT, "151.000")) is LedgerResult.Accepted)
+        assertTrue(rejected.accept(close("evidence-close-b", "1", PositionSide.LONG, VirtualOrderKind.LIMIT, "151.000")) is LedgerResult.Accepted)
+        applied(rejected.quote("151.001", "151.003"))
+        val rejectedSnapshot = rejected.ledger.snapshot()
+        assertFalse(audit(rejectedSnapshot, rejectedSnapshot.entries.filterNot { it is LedgerEntry.OrderRejected }).valid)
+    }
+
+    @Test
+    fun auditorRejectsLateFillAndIllegalTerminalOrderTransitions() {
+        val h = Harness()
+        val expiry = h.marketTime.plusSeconds(5)
+        assertTrue(h.accept(open("audit-late-fill", "1", PositionSide.LONG, VirtualOrderKind.LIMIT, "151.000", expiry)) is LedgerResult.Accepted)
+        applied(h.quote("150.001", "150.003", at = h.marketTime.plusSeconds(1)))
+        val snapshot = h.ledger.snapshot()
+        val fillIndex = snapshot.entries.indexOfFirst { it is LedgerEntry.Fill }
+        val transitionIndex = snapshot.entries.indexOfFirst {
+            it is LedgerEntry.OrderStateTransition && it.to == OrderStatus.FILLED
+        }
+        val fill = snapshot.entries[fillIndex] as LedgerEntry.Fill
+        val transition = snapshot.entries[transitionIndex] as LedgerEntry.OrderStateTransition
+        val late = snapshot.entries.toMutableList().also {
+            it[fillIndex] = fill.copy(virtualAt = expiry, cursor = fill.cursor.copy(eventOrdinal = fill.cursor.eventOrdinal + 1))
+            it[transitionIndex] = transition.copy(virtualAt = expiry, cursor = transition.cursor?.copy(eventOrdinal = transition.cursor.eventOrdinal + 1))
+        }
+        fun audit(entries: List<LedgerEntry>) = LedgerAuditor.reconstruct(
+            snapshot.initialCashJpy, entries, snapshot.cashBalanceJpy, snapshot.lots,
+            snapshot.orders.associateBy { it.order.orderId },
+        )
+        assertFalse(audit(late).valid)
+
+        val cancelledAfterFill = snapshot.entries.toMutableList().apply {
+            add(LedgerEntry.OrderCancelled(
+                eventId = "tampered-cancel-after-fill", orderId = fill.orderId,
+                reason = "invalid post-fill cancellation", sourceEventId = fill.quote.eventId,
+                commandId = "tampered-cancel-command", virtualAt = fill.virtualAt.plusSeconds(1),
+                cursor = fill.cursor, balanceBefore = snapshot.cashBalanceJpy, balanceAfter = snapshot.cashBalanceJpy,
+            ))
+            add(LedgerEntry.OrderStateTransition(
+                eventId = "tampered-transition-after-fill", orderId = fill.orderId,
+                from = OrderStatus.FILLED, to = OrderStatus.CANCELLED, reason = "invalid transition",
+                sourceEventId = fill.quote.eventId, commandId = "tampered-cancel-command",
+                virtualAt = fill.virtualAt.plusSeconds(1), cursor = fill.cursor,
+                balanceBefore = snapshot.cashBalanceJpy, balanceAfter = snapshot.cashBalanceJpy,
+            ))
+        }
+        assertFalse(audit(cancelledAfterFill).valid)
     }
 
     private fun open(
