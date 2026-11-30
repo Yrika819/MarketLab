@@ -360,7 +360,15 @@ class VirtualLedgerPersistenceInstrumentedTest {
             val beforeFailure = requireNotNull(failedBefore) { "isolated DB never produced SQLITE_FULL during existing-account update" }
             requireNotNull(failedUpdate)
             val sqlite = database.openHelper.writableDatabase
-            sqlite.execSQL("PRAGMA max_page_count = 1073741823")
+            val cappedPageLimit = sqlite.query("PRAGMA max_page_count").use { cursor ->
+                cursor.moveToFirst()
+                cursor.getLong(0)
+            }
+            val releasedPageLimit = sqlite.query("PRAGMA max_page_count = 1073741823").use { cursor ->
+                cursor.moveToFirst()
+                cursor.getLong(0)
+            }
+            assertTrue("isolated SQLite capacity limit was not released", releasedPageLimit > cappedPageLimit)
             val restored = store.restoreLedger(accountId)!!
             assertTrue(VirtualLedger.replay(restored.snapshot()).valid)
             assertTrue(restored.audit().valid)
@@ -822,12 +830,14 @@ class VirtualLedgerPersistenceInstrumentedTest {
                     isSuccess = { it is MarketEventResult.Applied && "fifo-close" in it.filledOrderIds },
                     verify = { before, after ->
                         val settlements = after.entries.filterIsInstance<LedgerEntry.Settlement>().drop(before.entries.filterIsInstance<LedgerEntry.Settlement>().size)
-                        assertEquals(2, settlements.size)
-                        assertTrue("FIFO case must contain a losing allocation", settlements.any { it.roundedAmount.signum() < 0 })
-                        assertTrue("FIFO case must contain a profitable allocation", settlements.any { it.roundedAmount.signum() > 0 })
+                        assertEquals(1, settlements.size)
                         val allocations = after.entries.filterIsInstance<LedgerEntry.Allocation>().drop(before.entries.filterIsInstance<LedgerEntry.Allocation>().size)
                         assertEquals(2, allocations.size)
                         assertEquals(2, allocations.map { it.lotId }.distinct().size)
+                        assertTrue("FIFO close must allocate one profitable lot", allocations.any { it.unroundedProfitLoss.signum() > 0 })
+                        assertTrue("FIFO close must allocate one losing lot", allocations.any { it.unroundedProfitLoss.signum() < 0 })
+                        assertEquals(BigDecimal("13"), settlements.single().roundedAmount)
+                        assertEquals(allocations.fold(BigDecimal.ZERO) { total, entry -> total.add(entry.unroundedProfitLoss) }, settlements.single().unroundedAmount)
                         assertEquals(BigDecimal("1500"), after.lots.filter { it.side == PositionSide.LONG }.fold(BigDecimal.ZERO) { total, lot -> total.add(lot.remainingQuantity) })
                         assertEquals(1, after.inputJournal.count { (it.payload as? LedgerInputPayload.SyntheticMarketEvent)?.event == update.event })
                         val settlementTotal = settlements.fold(BigDecimal.ZERO) { total, entry -> total.add(entry.roundedAmount) }
