@@ -25,7 +25,7 @@ The response-loss resolution path has an SQLite transaction fault-injection test
 - `VirtualLedger.replay(snapshot)` creates a fresh ledger from the first `AccountCreated` record and replays every later committed input in its saved order. It does not use the saved projection as replay input.
 - Replay compares each derived result and record, then compares the rebuilt balances, realized P/L, lots, orders/transitions, fills, FIFO allocations, settlements, virtual time, feed/session/generation/cursor, idempotency state, halt state, and revision to the saved checkpoint. The independent `LedgerAuditor` runs against the rebuilt result.
 - Replay rejects sequence gaps/reordering, duplicate IDs, altered payload/context/result, unsupported policies, and changed checkpoint data. Recovery-start, recovery-cancel, and recovery-complete records are included.
-- JVM tests exercise common sequencing, same-context idempotency, rejection exclusion, full replay, recovery replay, altered sequence/input/checkpoint rejection.
+- JVM tests exercise common sequencing, same-context idempotency, rejection exclusion, full replay, recovery replay, and rejection of missing/duplicate/reordered input, changed clocks, Quote contents, command payload/result, initial settings, financial history, and checkpoint data.
 
 ## P-R4 — PARTIAL; SQLite transaction-boundary cases A–E PASS
 
@@ -33,7 +33,15 @@ Added a test-only Room fault-injection seam at transaction boundaries A–E: bef
 
 ## P-R5 — PARTIAL; first process restart PASS, interrupted recovery pending
 
-Added host-driven instrumentation stages that create a synthetic portfolio, force-stop the target app, and restore it in a new process with PID comparison. The fixture includes multiple fills, a partial close and settlement, open positions, waiting limit/stop orders, cancellation, and expiry. Restore checks balances, positions, histories, independent replay, audit, no stale quote reuse, and a fresh synthetic-session fill. This first process replacement stage passed on API 26/36. A second scenario attempts to terminate the process immediately after the durable `RecoveryStarted` commit. In the first Formal run, the target Instrumentation process crashed before the host observed the commit marker and ADB reported the emulator offline. The test now explicitly kills its own target PID at the post-commit/pre-memory-update boundary, avoiding an indefinite blocking wait; rerun is pending. Until the second process restart and recovery audit pass, P-R5 remains PARTIAL.
+Host-driven instrumentation creates a synthetic portfolio, force-stops the target app, and restores it in a new process with PID and `/proc` start identity comparison. The fixture includes multiple fills, a partial close and settlement, open positions, waiting limit/stop orders, cancellation, and expiry. Restore checks balances, positions, histories, independent replay, audit, no stale quote reuse, and a fresh synthetic-session fill. The earlier normal process-replacement stage passed on API 26/36. The second scenario now independently reopens SQLite after `RecoveryStarted` commits, writes a run-scoped evidence marker, waits at the pre-memory-publication boundary, and lets the host verify the process is alive before explicitly force-stopping it. Host evidence records the PID disappearance; the next instrumentation stage verifies the second process and resumes recovery. Fresh API 26/36 execution is pending, so P-R5 remains PARTIAL.
+
+## Formal remediation changes in the current worktree
+
+- Removed the `rg` dependency and stopped relying on `adb logcat -c`; recovery evidence is keyed by a unique GitHub run/attempt/API/run ID and checked against the PR head SHA.
+- Added bounded ADB readiness checks for the selected serial, boot state/identity, Android API, installed package, and instrumentation runner. A changed emulator boot identity invalidates prior in-run evidence.
+- Added explicit classifications for absent markers, marker-command failures/timeouts, ADB communication failure, emulator offline, and invalid/stale markers. Interruption cleanup is bounded and preserves the original failure.
+- Connected XML now requires all seven normal app/persistence tests to execute and exactly the five host-only process stages to be reported as skipped. Host stages are separately required and recorded as JSON.
+- Local Cloud verification after the changes: `clean :app:assembleDebug :core:test :app:lintDebug :app:compileDebugAndroidTestKotlin` passed offline; 93 JVM tests passed, Debug APK is 11,794,228 bytes with SHA-256 `44038ee56ebeaff36289ce2db1e06147ef85acfafb65bfc3c8d2e3a11790656f`, and Python host-evidence tests passed. This Cloud task has no `adb`, so it cannot provide API 26/36 process recovery evidence. A fresh PR CI/Formal run is required for the current commit.
 
 ## P-R6 — PARTIAL
 

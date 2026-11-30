@@ -870,12 +870,23 @@ class VirtualLedgerTest {
         val cursor = h.currentCursor()
         val virtualAt = h.marketTime.plusSeconds(10)
         assertTrue(h.ledger.cancelOrder("journal-pending", "journal-cancel", virtualAt, cursor) is LedgerResult.Cancelled)
+        val expiresAt = h.marketTime.plusSeconds(20)
+        val acceptAt = h.marketTime
+        val acceptVirtualAt = virtualAt
+        assertTrue(h.accept(
+            open("journal-expiring", "1", PositionSide.LONG, VirtualOrderKind.LIMIT, "149.000", expiresAt),
+            at = acceptAt,
+            elapsedNanos = h.currentElapsed() + 1,
+            virtualAt = acceptVirtualAt,
+        ) is LedgerResult.Accepted)
+        assertTrue(h.ledger.advanceVirtualTime("journal-expire", expiresAt, h.currentCursor()) is LedgerResult.Expired)
 
         val snapshot = h.ledger.snapshot()
         assertEquals(snapshot.inputJournal.indices.map { it + 1L }, snapshot.inputJournal.map { it.sequence })
         assertTrue(snapshot.inputJournal.any { it.payload is LedgerInputPayload.SyntheticMarketEvent })
         assertTrue(snapshot.inputJournal.any { it.payload is LedgerInputPayload.OrderSubmitted })
         assertTrue(snapshot.inputJournal.any { it.payload is LedgerInputPayload.OrderCancellationRequested })
+        assertTrue(snapshot.inputJournal.any { it.payload is LedgerInputPayload.VirtualTimeAdvanced })
         val replay = VirtualLedger.replay(snapshot)
         assertTrue("replay errors: ${replay.errors}", replay.valid)
         assertEquals(snapshot, replay.rebuiltSnapshot)
@@ -906,6 +917,52 @@ class VirtualLedgerTest {
         assertFalse(VirtualLedger.replay(alteredInput).valid)
 
         assertFalse(VirtualLedger.replay(snapshot.copy(cashBalanceJpy = snapshot.cashBalanceJpy.add(BigDecimal.ONE))).valid)
+
+        assertFalse(VirtualLedger.replay(snapshot.copy(inputJournal = snapshot.inputJournal.dropLast(1))).valid)
+        assertFalse(VirtualLedger.replay(snapshot.copy(inputJournal = snapshot.inputJournal + snapshot.inputJournal.last())).valid)
+        val duplicateSequence = snapshot.copy(inputJournal = snapshot.inputJournal.toMutableList().also { records ->
+            records[2] = records[2].copy(sequence = records[1].sequence)
+        })
+        assertFalse(VirtualLedger.replay(duplicateSequence).valid)
+
+        val changedTime = snapshot.copy(inputJournal = snapshot.inputJournal.toMutableList().also { records ->
+            val index = records.indexOfFirst { it.payload is LedgerInputPayload.SyntheticMarketEvent }
+            records[index] = records[index].copy(context = records[index].context.copy(virtualAt = records[index].context.virtualAt!!.plusSeconds(1)))
+        })
+        assertFalse(VirtualLedger.replay(changedTime).valid)
+
+        val changedQuote = snapshot.copy(inputJournal = snapshot.inputJournal.toMutableList().also { records ->
+            val index = records.indexOfFirst { record ->
+                (record.payload as? LedgerInputPayload.SyntheticMarketEvent)?.event is MarketDataEvent.QuoteReceived
+            }
+            val record = records[index]
+            val payload = record.payload as LedgerInputPayload.SyntheticMarketEvent
+            val quote = (payload.event as MarketDataEvent.QuoteReceived).quote
+            records[index] = record.copy(payload = payload.copy(event = MarketDataEvent.QuoteReceived(quote.copy(
+                bid = quote.bid.add(quote.priceIncrement), ask = quote.ask.add(quote.priceIncrement),
+            ))))
+        })
+        assertFalse(VirtualLedger.replay(changedQuote).valid)
+
+        val changedResult = snapshot.copy(inputJournal = snapshot.inputJournal.toMutableList().also { records ->
+            val index = records.indexOfFirst { it.payload is LedgerInputPayload.OrderSubmitted }
+            records[index] = records[index].copy(result = LedgerInputResult.CommandCommitted(
+                LedgerResult.Rejected("tampered", "tamper-open"),
+            ))
+        })
+        assertFalse(VirtualLedger.replay(changedResult).valid)
+
+        assertFalse(VirtualLedger.replay(snapshot.copy(entries = snapshot.entries.dropLast(1))).valid)
+        val changedInitial = snapshot.accountConfiguration.copy(initialCashJpy = snapshot.initialCashJpy.add(BigDecimal.ONE))
+        assertFalse(VirtualLedger.replay(snapshot.copy(
+            initialCashJpy = changedInitial.initialCashJpy,
+            accountConfiguration = changedInitial,
+            inputJournal = snapshot.inputJournal.toMutableList().also { records ->
+                val first = records.first()
+                records[0] = first.copy(payload = LedgerInputPayload.AccountCreated(changedInitial))
+            },
+        )).valid)
+        assertTrue(runCatching { snapshot.accountConfiguration.copy(ledgerPolicyVersion = "unsupported-policy") }.isFailure)
     }
 
     @Test

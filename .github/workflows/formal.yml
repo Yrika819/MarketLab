@@ -2,7 +2,7 @@ name: Android Formal
 on:
   workflow_dispatch:
   pull_request:
-    paths: ['app/**', 'core/**', 'gradle/**', '*.gradle.kts', '.github/workflows/formal.yml', 'scripts/verify-android-formal.sh', 'scripts/capture-android-formal-diagnostics.sh']
+    paths: ['app/**', 'core/**', 'gradle/**', '*.gradle.kts', '.github/workflows/formal.yml', 'scripts/verify-android-formal.sh', 'scripts/formal_android_evidence.py', 'scripts/test_formal_android_evidence.py', 'scripts/capture-android-formal-diagnostics.sh']
 permissions:
   contents: read
 concurrency:
@@ -11,6 +11,7 @@ concurrency:
 env:
   ANDROID_HOME: /usr/local/lib/android/sdk
   ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+  MARKETLAB_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
 jobs:
   instrumented:
     strategy:
@@ -63,7 +64,7 @@ jobs:
           target: google_apis
           disable-animations: true
           disable-linux-hw-accel: false
-          script: scripts/verify-android-formal.sh test
+          script: scripts/verify-android-formal.sh test ${{ matrix.api-level }}
       - name: Capture emulator diagnostics
         if: always()
         shell: bash

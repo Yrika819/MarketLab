@@ -1,6 +1,7 @@
 package com.yrika819.marketlab.persistence
 
 import android.content.Context
+import android.os.Process
 import androidx.room.Room
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -18,8 +19,14 @@ import com.yrika819.marketlab.core.virtualledger.VirtualInstrument
 import com.yrika819.marketlab.core.virtualledger.VirtualLedger
 import com.yrika819.marketlab.core.virtualledger.VirtualOrder
 import com.yrika819.marketlab.core.virtualledger.VirtualOrderKind
+import com.yrika819.marketlab.core.virtualledger.stableType
 import java.math.BigDecimal
+import java.io.File
 import java.time.Instant
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import org.json.JSONArray
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
@@ -35,21 +42,31 @@ class VirtualLedgerProcessRecoveryInstrumentedTest {
 
     @Test
     fun prepareProcessDeathSnapshot() {
-        requireStage("prepare")
-        createScenario("process-death-account")
-        rememberPid("process-death-pid", android.os.Process.myPid())
+        requireRunStage("prepare")
+        val accountId = accountId("portfolio")
+        createScenario(accountId)
+        val db = database(accountId)
+        try {
+            val snapshot = RoomLedgerSnapshotCommitter(db).load(accountId)!!
+            writeEvidence("prepare", accountId, snapshot)
+        } finally {
+            db.close()
+        }
     }
 
     @Test
     fun restoreAfterProcessDeathAndResumeSyntheticSession() {
-        requireStage("restart")
-        val oldPid = rememberedPid("process-death-pid")
-        assertNotEquals("target process must have been replaced by the host runner", oldPid, android.os.Process.myPid())
-        val database = database("process-death-account")
+        requireRunStage("restart")
+        val accountId = accountId("portfolio")
+        val priorProcess = readEvidence("prepare", accountId)
+        assertNewProcess(priorProcess, "normal restore")
+        val database = database(accountId)
         try {
             val store = RoomLedgerSnapshotCommitter(database)
-            val before = store.load("process-death-account")!!
-            val restored = store.restoreLedger("process-death-account")!!
+            val before = store.load(accountId)!!
+            assertEquals(priorProcess.getLong("commitRevision"), before.commitRevision)
+            assertEquals(priorProcess.getLong("inputSequence"), before.inputJournal.last().sequence)
+            val restored = store.restoreLedger(accountId)!!
             val recovered = restored.snapshot()
             assertEquals(before.cashBalanceJpy, recovered.cashBalanceJpy)
             assertEquals(before.lots, recovered.lots)
@@ -66,9 +83,12 @@ class VirtualLedgerProcessRecoveryInstrumentedTest {
             assertTrue(restored.accountValuation(Instant.parse("2026-06-01T00:01:00Z"), Long.MAX_VALUE) is
                 com.yrika819.marketlab.core.virtualledger.AccountValuation.Unavailable)
 
-            feedNewSyntheticSession(restored)
+            feedNewSyntheticSession(restored, "normal-restore")
             assertEquals(OrderStatus.FILLED, restored.snapshot().orders.single { it.order.orderId == "post-restart-open" }.status)
-            assertTrue(VirtualLedger.replay(restored.snapshot()).valid)
+            val afterFreshSession = restored.snapshot()
+            assertTrue(VirtualLedger.replay(afterFreshSession).valid)
+            assertTrue(restored.audit().valid)
+            writeEvidence("restart-completed", accountId, afterFreshSession)
         } finally {
             database.close()
         }
@@ -76,69 +96,223 @@ class VirtualLedgerProcessRecoveryInstrumentedTest {
 
     @Test
     fun prepareInterruptedRecoverySnapshot() {
-        requireStage("interrupt-prepare")
-        createScenario("interrupted-recovery-account")
+        requireRunStage("interrupt-prepare")
+        val accountId = accountId("interrupted")
+        createScenario(accountId)
+        val db = database(accountId)
+        try {
+            val snapshot = RoomLedgerSnapshotCommitter(db).load(accountId)!!
+            writeEvidence("interrupt-prepare", accountId, snapshot)
+        } finally {
+            db.close()
+        }
     }
 
     @Test
     fun pauseAfterRecoveryStartForHostProcessTermination() {
-        requireStage("interrupt")
-        val pid = android.os.Process.myPid()
-        rememberPid("interrupted-recovery-pid", pid)
-        val database = database("interrupted-recovery-account")
-        val store = RoomLedgerSnapshotCommitter.withFaultInjector(database) { boundary ->
+        requireRunStage("interrupt")
+        val accountId = accountId("interrupted")
+        val previousProcess = readEvidence("interrupt-prepare", accountId)
+        assertNewProcess(previousProcess, "interrupted recovery start")
+        val pid = Process.myPid()
+        val startTicks = processStartTicks(pid)
+        val db = database(accountId)
+        val store = RoomLedgerSnapshotCommitter.withFaultInjector(db) { boundary ->
             if (boundary == LedgerCommitBoundary.AFTER_TRANSACTION_COMMIT) {
-                val snapshot = RoomLedgerSnapshotCommitter(database).load("interrupted-recovery-account")!!
-                if (snapshot.inputJournal.last().payload is com.yrika819.marketlab.core.virtualledger.LedgerInputPayload.RecoveryStarted) {
-                    android.util.Log.i("MarketLabRecovery", "MARKETLAB_RECOVERY_START_COMMITTED pid=$pid; terminating target process")
-                    // Kill the target after SQLite commit but before VirtualLedger publishes the
-                    // candidate in memory. Blocking here can trigger an Android ANR and obscure
-                    // the intended durable-commit/process-death boundary.
-                    android.os.Process.killProcess(pid)
+                // Reopen the database through an independent Room instance after commit. This
+                // proves the RecoveryStarted row is durable before the test process is killed.
+                val verificationDb = database(accountId)
+                val snapshot = try {
+                    val result = RoomLedgerSnapshotCommitter(verificationDb).loadResult(accountId)
+                    assertTrue("committed recovery checkpoint is not independently readable: $result",
+                        result is LedgerAccountLoadResult.Loaded)
+                    (result as LedgerAccountLoadResult.Loaded).snapshot
+                } finally {
+                    verificationDb.close()
+                }
+                val record = snapshot.inputJournal.lastOrNull()
+                val recovery = record?.payload as? com.yrika819.marketlab.core.virtualledger.LedgerInputPayload.RecoveryStarted
+                if (recovery != null) {
+                    assertEquals(snapshot.commitRevision, record.sequence)
+                    assertEquals(snapshot.lastEventCursor, record.context.eventCursor)
+                    assertEquals(record.context.executionGeneration, record.context.eventCursor?.executionGeneration)
+                    assertTrue("recovery ID must bind this unique account/run: ${recovery.recoveryId}",
+                        recovery.recoveryId.contains(runId()))
+                    writeEvidence(
+                        stage = "recovery-start-committed",
+                        accountId = accountId,
+                        snapshot = snapshot,
+                        pid = pid,
+                        processStart = startTicks,
+                        recoveryId = recovery.recoveryId,
+                        recoveryGeneration = requireNotNull(record.context.executionGeneration) {
+                            "RecoveryStarted input lacks execution generation"
+                        },
+                    )
+                    android.util.Log.i("MarketLabRecovery", "MARKETLAB_RECOVERY_START_COMMITTED run=${runId()} account=$accountId pid=$pid revision=${snapshot.commitRevision} sequence=${record.sequence}")
+                    // Keep the target alive at the exact post-commit/pre-memory-update boundary.
+                    // The host verifies this PID is still running, then explicitly force-stops
+                    // the app and records that intentional termination separately from a crash.
+                    check(CountDownLatch(1).await(90, TimeUnit.SECONDS)) {
+                        "host did not terminate the process at the committed recovery boundary"
+                    }
                 }
             }
         }
-        store.restoreLedger("interrupted-recovery-account")
-        database.close()
+        store.restoreLedger(accountId)
+        db.close()
         throw AssertionError("recovery did not pause after its durable RecoveryStarted input")
     }
 
     @Test
     fun resumeRecoveryAfterSecondProcessDeath() {
-        requireStage("resume")
-        val oldPid = rememberedPid("interrupted-recovery-pid")
-        assertNotEquals("interrupted recovery must resume in a new process", oldPid, android.os.Process.myPid())
-        val database = database("interrupted-recovery-account")
+        requireRunStage("resume")
+        val accountId = accountId("interrupted")
+        val committedEvidence = readEvidence("recovery-start-committed", accountId)
+        assertNewProcess(committedEvidence, "interrupted recovery resume")
+        val database = database(accountId)
         try {
             val store = RoomLedgerSnapshotCommitter(database)
-            val snapshot = store.load("interrupted-recovery-account")!!
-            assertTrue(snapshot.inputJournal.last().payload is com.yrika819.marketlab.core.virtualledger.LedgerInputPayload.RecoveryStarted)
-            val restored = store.restoreLedger("interrupted-recovery-account")!!
-            assertEquals(OrderStatus.CANCELLED, restored.snapshot().orders.single { it.order.orderId == "pending-limit" }.status)
-            assertEquals(OrderStatus.CANCELLED, restored.snapshot().orders.single { it.order.orderId == "pending-stop" }.status)
+            val snapshot = store.load(accountId)!!
+            val recoveryStarted = snapshot.inputJournal.last()
+            assertTrue(recoveryStarted.payload is com.yrika819.marketlab.core.virtualledger.LedgerInputPayload.RecoveryStarted)
+            assertEquals(committedEvidence.getLong("commitRevision"), snapshot.commitRevision)
+            assertEquals(committedEvidence.getLong("inputSequence"), recoveryStarted.sequence)
+            assertEquals(committedEvidence.getJSONArray("settlementEventIds").toString(), settlementsJson(snapshot).toString())
+            assertEquals(committedEvidence.getJSONArray("pendingOrders").toString(), pendingOrdersJson(snapshot).toString())
+            assertEquals(committedEvidence.getString("recoveryId"),
+                (recoveryStarted.payload as com.yrika819.marketlab.core.virtualledger.LedgerInputPayload.RecoveryStarted).recoveryId)
+            assertEquals(committedEvidence.getString("cashBalanceJpy"), snapshot.cashBalanceJpy.toPlainString())
+            assertEquals(committedEvidence.getJSONArray("lots").toString(), lotsJson(snapshot).toString())
+
+            val recoveryId = (recoveryStarted.payload as com.yrika819.marketlab.core.virtualledger.LedgerInputPayload.RecoveryStarted).recoveryId
+            val restored = store.restoreLedger(accountId)!!
+            val recovered = restored.snapshot()
+            assertEquals(OrderStatus.CANCELLED, recovered.orders.single { it.order.orderId == "pending-limit" }.status)
+            assertEquals(OrderStatus.CANCELLED, recovered.orders.single { it.order.orderId == "pending-stop" }.status)
+            assertEquals(committedEvidence.getString("cashBalanceJpy"), recovered.cashBalanceJpy.toPlainString())
+            assertEquals(committedEvidence.getJSONArray("lots").toString(), lotsJson(recovered).toString())
+            assertEquals(committedEvidence.getJSONArray("settlementEventIds").toString(), settlementsJson(recovered).toString())
+            assertTrue("recovery must cancel every order carried by the stale session", pendingOrdersJson(recovered).length() == 0)
+            val recoveryCancellations = recovered.inputJournal.mapNotNull {
+                it.payload as? com.yrika819.marketlab.core.virtualledger.LedgerInputPayload.RecoveryCancellation
+            }.filter { it.recoveryId == recoveryId }
+            assertEquals(2, recoveryCancellations.size)
+            assertEquals(2, recoveryCancellations.map { it.commandId }.distinct().size)
+            val completed = recovered.inputJournal.mapNotNull {
+                it.payload as? com.yrika819.marketlab.core.virtualledger.LedgerInputPayload.RecoveryCompleted
+            }.single { it.recoveryId == recoveryId }
+            assertEquals(recoveryId, completed.recoveryId)
             assertTrue(restored.audit().valid)
+            assertTrue(VirtualLedger.replay(recovered).valid)
+            assertTrue(restored.accountValuation(Instant.parse("2026-06-01T00:01:00Z"), Long.MAX_VALUE) is
+                com.yrika819.marketlab.core.virtualledger.AccountValuation.Unavailable)
+            feedNewSyntheticSession(restored, "interrupted-resume")
+            assertEquals(OrderStatus.FILLED, restored.snapshot().orders.single { it.order.orderId == "post-restart-open" }.status)
             assertTrue(VirtualLedger.replay(restored.snapshot()).valid)
-            assertTrue(restored.snapshot().inputJournal.any {
-                it.payload is com.yrika819.marketlab.core.virtualledger.LedgerInputPayload.RecoveryCompleted
-            })
+            assertTrue(restored.audit().valid)
+            writeEvidence("resume-completed", accountId, restored.snapshot(), recoveryId = recoveryId)
         } finally {
             database.close()
         }
     }
 
-    private fun requireStage(expected: String) {
-        assumeTrue("host process stage '$expected' is not selected", InstrumentationRegistry.getArguments().getString("marketlab_process_stage") == expected)
+    private fun requireRunStage(expected: String) {
+        val arguments = InstrumentationRegistry.getArguments()
+        assumeTrue("host process stage '$expected' is not selected", arguments.getString("marketlab_process_stage") == expected)
+        require(runId().matches(Regex("[A-Za-z0-9._-]{1,100}"))) { "invalid Formal run ID" }
+        require(apiLevel() in setOf("26", "36")) { "unsupported Formal API: ${apiLevel()}" }
     }
 
-    private fun rememberPid(key: String, pid: Int) {
-        targetContext.getSharedPreferences("marketlab-process-recovery-test", Context.MODE_PRIVATE)
-            .edit().putInt(key, pid).commit()
+    private fun runId(): String = requireNotNull(InstrumentationRegistry.getArguments().getString("marketlab_formal_run_id"))
+    private fun apiLevel(): String = requireNotNull(InstrumentationRegistry.getArguments().getString("marketlab_api_level"))
+    private fun accountId(scenario: String) = "formal-$scenario-${runId()}"
+    private fun evidenceName(stage: String) = "marketlab-formal-${runId()}-$stage.json"
+
+    private fun assertNewProcess(previous: JSONObject, label: String) {
+        assertEquals(runId(), previous.getString("testRunId"))
+        assertEquals(apiLevel(), previous.getString("apiLevel"))
+        assertNotEquals("$label must run under a new PID", previous.getInt("pid"), Process.myPid())
+        assertNotEquals("$label must have a distinct process start identity", previous.getString("processStartTicks"), processStartTicks(Process.myPid()))
+        assertEquals("$label must stay on the same emulator boot", previous.getString("bootId"), bootId())
     }
 
-    private fun rememberedPid(key: String): Int = targetContext
-        .getSharedPreferences("marketlab-process-recovery-test", Context.MODE_PRIVATE)
-        .getInt(key, -1)
-        .also { assertTrue("missing recorded process ID for $key", it > 0) }
+    private fun readEvidence(stage: String, accountId: String): JSONObject {
+        val evidence = JSONObject(targetContext.openFileInput(evidenceName(stage)).bufferedReader().use { it.readText() })
+        assertEquals(runId(), evidence.getString("testRunId"))
+        assertEquals(apiLevel(), evidence.getString("apiLevel"))
+        assertEquals(stage, evidence.getString("stage"))
+        assertEquals(accountId, evidence.getString("accountId"))
+        return evidence
+    }
+
+    private fun writeEvidence(
+        stage: String,
+        accountId: String,
+        snapshot: com.yrika819.marketlab.core.virtualledger.LedgerSnapshot,
+        pid: Int = Process.myPid(),
+        processStart: String = processStartTicks(pid),
+        recoveryId: String? = null,
+        recoveryGeneration: Long? = null,
+    ) {
+        val evidence = JSONObject()
+            .put("testRunId", runId())
+            .put("githubRunId", InstrumentationRegistry.getArguments().getString("marketlab_github_run_id", "local"))
+            .put("runAttempt", InstrumentationRegistry.getArguments().getString("marketlab_run_attempt", "1"))
+            .put("headSha", InstrumentationRegistry.getArguments().getString("marketlab_head_sha", "local"))
+            .put("apiLevel", apiLevel())
+            .put("stage", stage)
+            .put("accountId", accountId)
+            .put("pid", pid)
+            .put("processStartTicks", processStart)
+            .put("bootId", bootId())
+            .put("commitRevision", snapshot.commitRevision)
+            .put("inputSequence", snapshot.inputJournal.last().sequence)
+            .put("inputPayloadType", snapshot.inputJournal.last().payload.stableType())
+            .put("executionGeneration", snapshot.lastEventCursor?.executionGeneration ?: 0L)
+            .put("cashBalanceJpy", snapshot.cashBalanceJpy.toPlainString())
+            .put("lots", lotsJson(snapshot))
+            .put("settlementEventIds", settlementsJson(snapshot))
+            .put("pendingOrders", pendingOrdersJson(snapshot))
+            .put("halted", snapshot.halted)
+        if (recoveryId != null) evidence.put("recoveryId", recoveryId)
+        if (recoveryGeneration != null) evidence.put("recoveryGeneration", recoveryGeneration)
+        val evidenceFile = File(targetContext.filesDir, evidenceName(stage))
+        targetContext.openFileOutput(evidenceFile.name, Context.MODE_PRIVATE).use { output ->
+            output.write(evidence.toString().toByteArray(Charsets.UTF_8))
+            output.fd.sync()
+        }
+    }
+
+    private fun lotsJson(snapshot: com.yrika819.marketlab.core.virtualledger.LedgerSnapshot) = JSONArray().apply {
+        snapshot.lots.sortedBy { it.lotId }.forEach { lot ->
+            put(JSONObject()
+                .put("lotId", lot.lotId)
+                .put("side", lot.side.name)
+                .put("remainingQuantity", lot.remainingQuantity.toPlainString())
+                .put("entryPrice", lot.entryPrice.toPlainString()))
+        }
+    }
+
+    private fun settlementsJson(snapshot: com.yrika819.marketlab.core.virtualledger.LedgerSnapshot) = JSONArray().apply {
+        snapshot.entries.filterIsInstance<com.yrika819.marketlab.core.virtualledger.LedgerEntry.Settlement>()
+            .forEach { put(it.eventId) }
+    }
+
+    private fun pendingOrdersJson(snapshot: com.yrika819.marketlab.core.virtualledger.LedgerSnapshot) = JSONArray().apply {
+        snapshot.orders.filter { it.status in setOf(OrderStatus.ACCEPTED, OrderStatus.WORKING, OrderStatus.TRIGGERED) }
+            .sortedBy { it.acceptanceOrdinal }
+            .forEach { put(it.order.orderId) }
+    }
+
+    private fun processStartTicks(pid: Int): String {
+        val stat = File("/proc/$pid/stat").readText()
+        val closeParen = stat.lastIndexOf(')')
+        require(closeParen > 0) { "cannot parse process stat for pid=$pid" }
+        return stat.substring(closeParen + 1).trim().split(Regex("\\s+"))[19]
+    }
+
+    private fun bootId(): String = File("/proc/sys/kernel/random/boot_id").readText().trim()
 
     private fun database(name: String) = Room.databaseBuilder(targetContext, VirtualLedgerDatabase::class.java, "$name.db")
         .allowMainThreadQueries()
@@ -184,11 +358,11 @@ class VirtualLedgerProcessRecoveryInstrumentedTest {
         }
     }
 
-    private fun feedNewSyntheticSession(ledger: VirtualLedger) {
+    private fun feedNewSyntheticSession(ledger: VirtualLedger, scenario: String) {
         val pair = ledger.instrument.pair
         val base = Instant.parse("2026-06-01T00:02:00Z")
-        val session = "post-restart-session"
-        val source = QuoteSource.Synthetic("process-recovery", 99L)
+        val session = "session-${runId()}-$scenario"
+        val source = QuoteSource.Synthetic("process-recovery-${runId()}", 99L)
         var ordinal = 0L
         var elapsed = 1_000_000_000L
         fun apply(event: MarketDataEvent, time: Instant) {
