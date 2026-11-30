@@ -42,6 +42,110 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class VirtualLedgerPersistenceInstrumentedTest {
     @Test
+    fun isolatedRoomMigrationMissingAndFailureProtectOriginalDatabase() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        for (injectFailure in listOf(false, true)) {
+            val name = "migration-failure-$injectFailure-${System.nanoTime()}.db"
+            val v1 = Room.databaseBuilder(context, VirtualLedgerDatabase::class.java, name).allowMainThreadQueries().build()
+            var ddlReached = false
+            try {
+                val ledger = VirtualLedger("migration-account", VirtualInstrument(CurrencyPair.of("EUR", "JPY"), BigDecimal("0.001")), BigDecimal("100000"), snapshotCommitter = RoomLedgerSnapshotCommitter(v1))
+                populateMigrationFixture(ledger, "failure-$injectFailure")
+                val before = ledger.snapshot()
+                val checkpoint = v1.ledgerDao().checkpoint("migration-account")
+                val inputs = v1.ledgerDao().inputs("migration-account")
+                val journal = v1.ledgerDao().journal("migration-account")
+                val oldHash = v1.openHelper.writableDatabase.query("SELECT identity_hash FROM room_master_table WHERE id=42").use { it.moveToFirst(); it.getString(0) }
+                v1.close()
+                val builder = Room.databaseBuilder(context, TestMigrationDatabase::class.java, name).allowMainThreadQueries()
+                if (injectFailure) builder.addMigrations(object : androidx.room.migration.Migration(1, 2) {
+                    override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                        db.execSQL("CREATE TABLE migration_test_metadata (id INTEGER NOT NULL PRIMARY KEY)")
+                        ddlReached = db.query("SELECT COUNT(*) FROM sqlite_master WHERE name='migration_test_metadata'").use { it.moveToFirst(); it.getInt(0) == 1 }
+                        throw IllegalStateException("intentional migration failure after DDL")
+                    }
+                })
+                val v2 = builder.build()
+                val failure = try { runCatching { v2.openHelper.writableDatabase }.exceptionOrNull() } finally { v2.close() }
+                assertNotNull(failure)
+                if (injectFailure) assertTrue(ddlReached) else assertTrue(failure.toString().contains("migration", ignoreCase = true))
+                val restored = Room.databaseBuilder(context, VirtualLedgerDatabase::class.java, name).allowMainThreadQueries().build()
+                try {
+                    val sql = restored.openHelper.writableDatabase
+                    assertEquals(1L, sql.query("PRAGMA user_version").use { it.moveToFirst(); it.getLong(0) })
+                    assertEquals(0L, sql.query("SELECT COUNT(*) FROM sqlite_master WHERE name='migration_test_metadata'").use { it.moveToFirst(); it.getLong(0) })
+                    assertEquals(oldHash, sql.query("SELECT identity_hash FROM room_master_table WHERE id=42").use { it.moveToFirst(); it.getString(0) })
+                    assertEquals(checkpoint, restored.ledgerDao().checkpoint("migration-account"))
+                    assertEquals(inputs, restored.ledgerDao().inputs("migration-account"))
+                    assertEquals(journal, restored.ledgerDao().journal("migration-account"))
+                    val loaded = RoomLedgerSnapshotCommitter(restored).load("migration-account")!!
+                    assertEquals(before, loaded)
+                    assertTrue(VirtualLedger.replay(loaded).valid)
+                    assertTrue(RoomLedgerSnapshotCommitter(restored).restoreLedger("migration-account")!!.audit().valid)
+                    android.util.Log.i("MarketLabMigration", "PASS injected=$injectFailure ddlReached=$ddlReached error=$failure version=1 revision=${loaded.commitRevision} sequence=${loaded.inputJournal.last().sequence} replay=true audit=true")
+                } finally { restored.close() }
+            } finally { v1.close(); context.deleteDatabase(name) }
+        }
+    }
+    @Test
+    fun isolatedRoomForwardMigrationPreservesLedgerRows() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val name = "migration-success-${System.nanoTime()}.db"
+        val v1 = Room.databaseBuilder(context, VirtualLedgerDatabase::class.java, name).allowMainThreadQueries().build()
+        try {
+            val pair = CurrencyPair.of("EUR", "JPY")
+            val store = RoomLedgerSnapshotCommitter(v1)
+            val ledger = VirtualLedger("migration-account", VirtualInstrument(pair, BigDecimal("0.001")), BigDecimal("100000"), snapshotCommitter = store)
+            val feed = MatrixSyntheticFeed(ledger, pair, "migration-session")
+            feed.connectAndQuote("150.000", "150.002")
+            assertTrue(feed.accept(openOrder("migration-open", "1000", PositionSide.LONG)) is LedgerResult.Accepted)
+            feed.publishQuote("150.003", "150.005")
+            assertTrue(feed.accept(openOrder("migration-open-two", "2000", PositionSide.LONG)) is LedgerResult.Accepted)
+            feed.publishQuote("150.010", "150.012")
+            assertTrue(feed.accept(VirtualOrder("migration-close", pair, OrderAction.CLOSE, PositionSide.LONG, BigDecimal("1500"))) is LedgerResult.Accepted)
+            feed.publishQuote("150.020", "150.022")
+            assertTrue(feed.accept(openOrder("migration-pending", "1000", PositionSide.LONG, VirtualOrderKind.LIMIT, "149.000")) is LedgerResult.Accepted)
+            assertTrue(feed.accept(openOrder("migration-cancel", "1000", PositionSide.LONG, VirtualOrderKind.LIMIT, "149.000")) is LedgerResult.Accepted)
+            assertTrue(ledger.cancelOrder("migration-cancel", "migration-cancel-command", feed.now, requireNotNull(ledger.currentEventCursor())) is LedgerResult.Cancelled)
+            val before = ledger.snapshot()
+            val checkpoint = v1.ledgerDao().checkpoint("migration-account")
+            val journal = v1.ledgerDao().journal("migration-account")
+            val inputs = v1.ledgerDao().inputs("migration-account")
+            v1.close()
+            val v2 = Room.databaseBuilder(context, TestMigrationDatabase::class.java, name)
+                .addMigrations(TEST_MIGRATION_1_2).allowMainThreadQueries().build()
+            try {
+                val sql = v2.openHelper.writableDatabase
+                assertEquals(2L, sql.query("PRAGMA user_version").use { it.moveToFirst(); it.getLong(0) })
+                assertEquals(1L, sql.query("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='migration_test_metadata'").use { it.moveToFirst(); it.getLong(0) })
+                assertEquals(checkpoint, v2.ledgerDao().checkpoint("migration-account"))
+                assertEquals(journal, v2.ledgerDao().journal("migration-account"))
+                assertEquals(inputs, v2.ledgerDao().inputs("migration-account"))
+                val actual = com.yrika819.marketlab.core.virtualledger.LedgerSnapshotCodec.decode(v2.ledgerDao().checkpoint("migration-account")!!.snapshotJson)
+                assertEquals(before, actual)
+                assertTrue(VirtualLedger.replay(actual).valid)
+            } finally { v2.close() }
+        } finally {
+            v1.close()
+            context.deleteDatabase(name)
+        }
+    }
+
+    private fun populateMigrationFixture(ledger: VirtualLedger, session: String) {
+        val pair = CurrencyPair.of("EUR", "JPY")
+        val feed = MatrixSyntheticFeed(ledger, pair, session)
+        feed.connectAndQuote("150.000", "150.002")
+        assertTrue(feed.accept(openOrder("open-one", "1000", PositionSide.LONG)) is LedgerResult.Accepted)
+        feed.publishQuote("150.003", "150.005")
+        assertTrue(feed.accept(openOrder("open-two", "2000", PositionSide.LONG)) is LedgerResult.Accepted)
+        feed.publishQuote("150.010", "150.012")
+        assertTrue(feed.accept(VirtualOrder("close", pair, OrderAction.CLOSE, PositionSide.LONG, BigDecimal("1500"))) is LedgerResult.Accepted)
+        feed.publishQuote("150.020", "150.022")
+        assertTrue(feed.accept(openOrder("pending", "1000", PositionSide.LONG, VirtualOrderKind.LIMIT, "149.000")) is LedgerResult.Accepted)
+        assertTrue(feed.accept(openOrder("cancel", "1000", PositionSide.LONG, VirtualOrderKind.LIMIT, "149.000")) is LedgerResult.Accepted)
+        assertTrue(ledger.cancelOrder("cancel", "cancel-command", feed.now, requireNotNull(ledger.currentEventCursor())) is LedgerResult.Cancelled)
+    }
+    @Test
     fun osFilePermissionsDenyWritesAndPreserveSyntheticLedger() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val dir = java.io.File(context.filesDir, "permission-test-${System.nanoTime()}")

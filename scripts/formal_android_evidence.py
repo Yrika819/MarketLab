@@ -30,6 +30,8 @@ REQUIRED_CONNECTED_METHODS = {
     "isolatedMaxPageCountProducesSqliteFullForAccountCreationAndUpdate",
     "readOnlySqliteConnectionRejectsLedgerCommitWithoutMemoryOrDurableAdvance",
     "osFilePermissionsDenyWritesAndPreserveSyntheticLedger",
+    "isolatedRoomForwardMigrationPreservesLedgerRows",
+    "isolatedRoomMigrationMissingAndFailureProtectOriginalDatabase",
     "unsupportedLedgerMetadataAndFutureRoomVersionFailClosedWithoutReset",
     "sqliteCheckpointAndJournalCorruptionNeverBecomesMissingOrFreshAccount",
 }

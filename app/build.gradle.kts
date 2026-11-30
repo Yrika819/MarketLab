@@ -42,6 +42,7 @@ dependencies {
     androidTestImplementation(libs.compose.ui)
     androidTestImplementation(libs.uiautomator)
     androidTestImplementation(libs.room.testing)
+    add("kspAndroidTest", libs.room.compiler)
 }
 
 ksp {
