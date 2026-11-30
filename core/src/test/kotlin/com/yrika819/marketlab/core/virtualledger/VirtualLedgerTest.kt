@@ -1063,9 +1063,10 @@ class VirtualLedgerTest {
     fun failedDurableCommitKeepsFinancialStateAtPreviousCheckpointAndHalts() {
         var failWrites = false
         var durable: LedgerSnapshot? = null
-        val committer = LedgerSnapshotCommitter { snapshot ->
-            if (failWrites) error("injected storage failure")
+        val committer = LedgerSnapshotCommitter { _, snapshot ->
+            if (failWrites) return@LedgerSnapshotCommitter LedgerCommitOutcome.NotCommitted("injected storage failure")
             durable = snapshot
+            LedgerCommitOutcome.Committed(snapshot.commitRevision)
         }
         val h = Harness(committer = committer)
         val before = requireNotNull(durable)
@@ -1078,12 +1079,54 @@ class VirtualLedgerTest {
         assertTrue(h.ledger.snapshot().orders.isEmpty())
         assertEquals(before.entries, h.ledger.snapshot().entries)
         assertEquals(before.entries, requireNotNull(durable).entries)
+        assertTrue(h.ledger.persistenceCommitFailure() is LedgerCommitOutcome.NotCommitted)
+    }
+
+    @Test
+    fun failedAccountCreationIsSurfacedInsteadOfReturningAnInMemoryOnlyLedger() {
+        val failure = assertThrows(LedgerAccountCreationException::class.java) {
+            VirtualLedger(
+                accountId = "create-fail",
+                instrument = VirtualInstrument(CurrencyPair.of("EUR", "JPY"), bd("0.001")),
+                initialCashJpy = bd("1000"),
+                snapshotCommitter = LedgerSnapshotCommitter { _, _ -> LedgerCommitOutcome.NotCommitted("disk write rejected") },
+            )
+        }
+
+        assertTrue(failure.outcome is LedgerCommitOutcome.NotCommitted)
+    }
+
+    @Test
+    fun ambiguousCommitOutcomeIsDistinctAndRequiresReload() {
+        var uncertain = false
+        var durable: LedgerSnapshot? = null
+        val committer = LedgerSnapshotCommitter { _, snapshot ->
+            if (uncertain) LedgerCommitOutcome.OutcomeUnknown("simulated lost commit response")
+            else {
+                durable = snapshot
+                LedgerCommitOutcome.Committed(snapshot.commitRevision)
+            }
+        }
+        val h = Harness(committer = committer)
+        val prior = requireNotNull(durable)
+        uncertain = true
+
+        val result = h.accept(open("unknown-commit", "1", PositionSide.LONG))
+
+        assertTrue(result is LedgerResult.IntegrityFailure)
+        assertTrue(h.ledger.persistenceCommitFailure() is LedgerCommitOutcome.OutcomeUnknown)
+        assertTrue(h.ledger.snapshot().halted)
+        assertEquals(prior.commitRevision, h.ledger.snapshot().commitRevision)
+        assertEquals(prior.entries, h.ledger.snapshot().entries)
     }
 
     @Test
     fun restoreAuditsJournalCancelsOldSessionOrdersAndStartsWithoutMarketData() {
         var durable: LedgerSnapshot? = null
-        val committer = LedgerSnapshotCommitter { durable = it }
+        val committer = LedgerSnapshotCommitter { _, snapshot ->
+            durable = snapshot
+            LedgerCommitOutcome.Committed(snapshot.commitRevision)
+        }
         val h = Harness(committer = committer)
         assertTrue(h.accept(open("restore-open", "5", PositionSide.LONG)) is LedgerResult.Accepted)
         applied(h.quote("150.001", "150.003"))
@@ -1112,7 +1155,11 @@ class VirtualLedgerTest {
         )
 
         assertThrows(IllegalArgumentException::class.java) {
-            VirtualLedger.restore(corrupted, VirtualInstrument(h.pair, h.priceIncrement), committer = LedgerSnapshotCommitter {})
+            VirtualLedger.restore(
+                corrupted,
+                VirtualInstrument(h.pair, h.priceIncrement),
+                committer = LedgerSnapshotCommitter { _, snapshot -> LedgerCommitOutcome.Committed(snapshot.commitRevision) },
+            )
         }
     }
 

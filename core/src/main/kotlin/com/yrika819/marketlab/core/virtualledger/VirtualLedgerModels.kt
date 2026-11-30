@@ -321,6 +321,7 @@ data class LedgerSnapshot(
     val processedMarketEvents: Map<String, MarketDataEvent> = emptyMap(),
     val commandFingerprints: Map<String, String> = emptyMap(),
     val commandResults: Map<String, LedgerResult> = emptyMap(),
+    val commitRevision: Long = 0,
 )
 
 @Serializable

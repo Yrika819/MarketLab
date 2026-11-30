@@ -2,11 +2,11 @@
   "formatVersion": 1,
   "database": {
     "version": 1,
-    "identityHash": "9fdbac29aada3ca9a88e5ad2e7f9e864",
+    "identityHash": "2d2ceb570403843f131a4d75256cbaa5",
     "entities": [
       {
         "tableName": "ledger_checkpoint",
-        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`accountId` TEXT NOT NULL, `schemaVersion` INTEGER NOT NULL, `policyVersion` TEXT NOT NULL, `lastSequence` INTEGER NOT NULL, `snapshotJson` TEXT NOT NULL, PRIMARY KEY(`accountId`))",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`accountId` TEXT NOT NULL, `schemaVersion` INTEGER NOT NULL, `policyVersion` TEXT NOT NULL, `revision` INTEGER NOT NULL, `lastSequence` INTEGER NOT NULL, `snapshotJson` TEXT NOT NULL, PRIMARY KEY(`accountId`))",
         "fields": [
           {
             "fieldPath": "accountId",
@@ -24,6 +24,12 @@
             "fieldPath": "policyVersion",
             "columnName": "policyVersion",
             "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "revision",
+            "columnName": "revision",
+            "affinity": "INTEGER",
             "notNull": true
           },
           {
@@ -171,7 +177,7 @@
     ],
     "setupQueries": [
       "CREATE TABLE IF NOT EXISTS room_master_table (id INTEGER PRIMARY KEY,identity_hash TEXT)",
-      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, '9fdbac29aada3ca9a88e5ad2e7f9e864')"
+      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, '2d2ceb570403843f131a4d75256cbaa5')"
     ]
   }
 }

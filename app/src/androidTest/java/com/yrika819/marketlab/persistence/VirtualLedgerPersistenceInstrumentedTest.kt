@@ -13,10 +13,13 @@ import com.yrika819.marketlab.core.virtualledger.VirtualOrder
 import com.yrika819.marketlab.core.virtualledger.OrderAction
 import com.yrika819.marketlab.core.virtualledger.PositionSide
 import com.yrika819.marketlab.core.virtualledger.LedgerResult
+import com.yrika819.marketlab.core.virtualledger.LedgerCommitOutcome
+import com.yrika819.marketlab.core.virtualledger.LedgerAccountCreationException
 import java.math.BigDecimal
 import java.time.Instant
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -82,6 +85,51 @@ class VirtualLedgerPersistenceInstrumentedTest {
             }
         } finally {
             database.close()
+            context.deleteDatabase(name)
+        }
+    }
+
+    @Test
+    fun revisionCasRejectsStaleWriterAcrossRoomInstancesAndSeparatesMissingFromCorrupt() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val name = "ledger-cas-${System.nanoTime()}.db"
+        val dbA = Room.databaseBuilder(context, VirtualLedgerDatabase::class.java, name).allowMainThreadQueries().build()
+        val dbB = Room.databaseBuilder(context, VirtualLedgerDatabase::class.java, name).allowMainThreadQueries().build()
+        try {
+            val storeA = RoomLedgerSnapshotCommitter(dbA)
+            val storeB = RoomLedgerSnapshotCommitter(dbB)
+            assertTrue(storeA.loadResult("absent-account") is LedgerAccountLoadResult.NotFound)
+            val ledger = VirtualLedger(
+                accountId = "cas-account",
+                instrument = VirtualInstrument(CurrencyPair.of("USD", "JPY"), BigDecimal("0.001")),
+                initialCashJpy = BigDecimal("100000"),
+                snapshotCommitter = storeA,
+            )
+            val revisionOne = ledger.snapshot()
+            assertEquals(1L, revisionOne.commitRevision)
+
+            val haltedRevisionTwo = revisionOne.copy(halted = true, commitRevision = 2)
+            assertEquals(LedgerCommitOutcome.Committed(2), storeA.commit(1, haltedRevisionTwo))
+            val staleClearHalt = revisionOne.copy(halted = false, commitRevision = 2)
+            assertTrue(storeB.commit(1, staleClearHalt) is LedgerCommitOutcome.Conflict)
+            assertTrue(storeB.commit(null, revisionOne) is LedgerCommitOutcome.Conflict)
+            assertTrue(storeB.load("cas-account")!!.halted)
+            assertThrows(LedgerAccountCreationException::class.java) {
+                VirtualLedger(
+                    "cas-account",
+                    VirtualInstrument(CurrencyPair.of("USD", "JPY"), BigDecimal("0.001")),
+                    BigDecimal("100000"),
+                    snapshotCommitter = storeB,
+                )
+            }
+
+            dbB.openHelper.writableDatabase.execSQL(
+                "UPDATE ledger_checkpoint SET snapshotJson = 'not-json' WHERE accountId = 'cas-account'",
+            )
+            assertTrue(storeA.loadResult("cas-account") is LedgerAccountLoadResult.Corrupt)
+        } finally {
+            dbA.close()
+            dbB.close()
             context.deleteDatabase(name)
         }
     }

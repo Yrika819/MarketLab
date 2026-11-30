@@ -54,6 +54,7 @@ class VirtualLedger(
         val latestEvaluatedAt: Instant? = null,
         val latestEvaluatedElapsedNanos: Long? = null,
         val halted: Boolean = false,
+        val commitRevision: Long = 0,
     )
 
     private val quoteSequenceGuard = QuoteSequenceGuard()
@@ -61,6 +62,7 @@ class VirtualLedger(
     private val roundingRuleVersion = "JPY-HALF_UP-SETTLEMENT-EVENT-v1"
     private val initialCash: BigDecimal
     private var state: State
+    private var lastPersistenceFailure: LedgerCommitOutcome? = null
 
     init {
         require(accountId.isNotBlank())
@@ -68,7 +70,23 @@ class VirtualLedger(
         require(initialCashJpy.stripTrailingZeros().scale() <= 0) { "JPY balance must be a whole number" }
         initialCash = initialCashJpy.setScale(0, RoundingMode.UNNECESSARY)
         state = State(initialCash)
-        if (snapshotCommitter != null) commitState(state)
+        snapshotCommitter?.let { committer ->
+            val initial = snapshotOf(state.copy(commitRevision = 1))
+            val outcome = try {
+                committer.commit(expectedRevision = null, snapshot = initial)
+            } catch (failure: Exception) {
+                LedgerCommitOutcome.OutcomeUnknown(failure.message ?: failure::class.java.simpleName)
+            }
+            when (outcome) {
+                is LedgerCommitOutcome.Committed -> {
+                    if (outcome.revision != 1L) {
+                        throw LedgerAccountCreationException(LedgerCommitOutcome.OutcomeUnknown("create returned revision ${outcome.revision}, expected 1"))
+                    }
+                    state = state.copy(commitRevision = 1)
+                }
+                else -> throw LedgerAccountCreationException(outcome)
+            }
+        }
     }
 
     /**
@@ -396,7 +414,7 @@ class VirtualLedger(
             latestEvaluatedAt = evaluatedAt,
             latestEvaluatedElapsedNanos = evaluatedElapsedNanos,
         )
-        if (!commitState(nextState)) return MarketEventResult.IntegrityFailure("durable ledger commit failed; ledger halted")
+        if (!commitState(nextState)) return MarketEventResult.IntegrityFailure(commitFailureMessage())
         return MarketEventResult.Applied(sourceEventId, filledIds)
     }
 
@@ -504,7 +522,7 @@ class VirtualLedger(
             latestEvaluatedAt = acceptedAt,
             latestEvaluatedElapsedNanos = acceptedElapsedNanos,
         )
-        if (!commitState(nextState)) return LedgerResult.IntegrityFailure("durable ledger commit failed; ledger halted")
+        if (!commitState(nextState)) return LedgerResult.IntegrityFailure(commitFailureMessage())
         return LedgerResult.Accepted(accepted)
     }
 
@@ -558,7 +576,7 @@ class VirtualLedger(
             commandResults = state.commandResults + (commandId to result),
             latestVirtualTime = virtualAt,
         )
-        if (!commitState(nextState)) return LedgerResult.IntegrityFailure("durable ledger commit failed; ledger halted")
+        if (!commitState(nextState)) return LedgerResult.IntegrityFailure(commitFailureMessage())
         return result
     }
 
@@ -597,7 +615,7 @@ class VirtualLedger(
             commandResults = state.commandResults + (commandId to result),
             latestVirtualTime = virtualAt,
         )
-        if (!commitState(nextState)) return LedgerResult.IntegrityFailure("durable ledger commit failed; ledger halted")
+        if (!commitState(nextState)) return LedgerResult.IntegrityFailure(commitFailureMessage())
         return result
     }
 
@@ -622,6 +640,7 @@ class VirtualLedger(
         processedMarketEvents = candidate.processedMarketEvents,
         commandFingerprints = candidate.commandFingerprints,
         commandResults = candidate.commandResults,
+        commitRevision = candidate.commitRevision,
     )
 
     /** A command must echo this complete cursor; ordinals alone are unsafe across reconnects. */
@@ -637,15 +656,48 @@ class VirtualLedger(
     }
 
     private fun commitState(candidate: State): Boolean {
-        try {
-            snapshotCommitter?.commit(snapshotOf(candidate))
-        } catch (_: Exception) {
-            // The sequence guard may already have observed the input. Fail closed until reload.
+        val expectedRevision = state.commitRevision
+        val nextRevision = try {
+            Math.addExact(expectedRevision, 1L)
+        } catch (_: ArithmeticException) {
+            lastPersistenceFailure = LedgerCommitOutcome.NotCommitted("account revision is exhausted")
             state = state.copy(halted = true)
             return false
         }
-        state = candidate
-        return true
+        if (snapshotCommitter == null) {
+            state = candidate.copy(commitRevision = nextRevision)
+            return true
+        }
+        val outcome = try {
+            snapshotCommitter?.commit(expectedRevision, snapshotOf(candidate.copy(commitRevision = nextRevision)))
+                ?: LedgerCommitOutcome.OutcomeUnknown("snapshot committer disappeared")
+        } catch (failure: Exception) {
+            LedgerCommitOutcome.OutcomeUnknown(failure.message ?: failure::class.java.simpleName)
+        }
+        if (outcome is LedgerCommitOutcome.Committed && outcome.revision == nextRevision) {
+            state = candidate.copy(commitRevision = outcome.revision)
+            lastPersistenceFailure = null
+            return true
+        }
+        lastPersistenceFailure = when {
+            outcome is LedgerCommitOutcome.Committed -> LedgerCommitOutcome.OutcomeUnknown(
+                "committer acknowledged revision ${outcome.revision}, expected $nextRevision",
+            )
+            else -> outcome
+        }
+        // A sequence guard can already have observed the input. Never continue from a divergent writer.
+        state = state.copy(halted = true)
+        return false
+    }
+
+    @Synchronized
+    fun persistenceCommitFailure(): LedgerCommitOutcome? = lastPersistenceFailure
+
+    private fun commitFailureMessage(): String = when (val failure = lastPersistenceFailure) {
+        is LedgerCommitOutcome.NotCommitted -> "durable commit did not commit: ${failure.reason}; ledger halted"
+        is LedgerCommitOutcome.Conflict -> "durable commit revision conflict: expected ${failure.expectedRevision}, actual ${failure.actualRevision}; ledger halted"
+        is LedgerCommitOutcome.OutcomeUnknown -> "durable commit outcome is unknown: ${failure.reason}; reload and audit before retry"
+        is LedgerCommitOutcome.Committed, null -> "durable ledger commit failed; ledger halted"
     }
 
     /** Restore only a journal-audited checkpoint. The feed is always stopped and has no mark. */
@@ -727,6 +779,7 @@ class VirtualLedger(
                 latestEvaluatedAt = listOfNotNull(snapshot.lastEventAt, lastAcceptedAt, lastReceivedAt).maxOrNull(),
                 latestEvaluatedElapsedNanos = null,
                 halted = snapshot.halted,
+                commitRevision = snapshot.commitRevision,
             )
             ledger.snapshotCommitter = committer
             if (cursor != null) {

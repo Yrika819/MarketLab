@@ -6,10 +6,20 @@ import kotlinx.serialization.json.Json
 const val LEDGER_SCHEMA_VERSION = 1
 const val LEDGER_POLICY_VERSION = "virtual-ledger-v1"
 
-/** Android implementations commit the journal append and checkpoint in one database transaction. */
+sealed interface LedgerCommitOutcome {
+    data class Committed(val revision: Long) : LedgerCommitOutcome
+    data class NotCommitted(val reason: String) : LedgerCommitOutcome
+    data class Conflict(val expectedRevision: Long?, val actualRevision: Long?) : LedgerCommitOutcome
+    data class OutcomeUnknown(val reason: String) : LedgerCommitOutcome
+}
+
+class LedgerAccountCreationException(val outcome: LedgerCommitOutcome) :
+    IllegalStateException("New virtual account could not be durably created: $outcome")
+
+/** Android implementations enforce account creation or revision-checked update in one DB transaction. */
 fun interface LedgerSnapshotCommitter {
-    /** Must return only after the full snapshot and newly appended journal records are durable. */
-    fun commit(snapshot: LedgerSnapshot)
+    /** A null expected revision means create-only; non-null means compare-and-swap update. */
+    fun commit(expectedRevision: Long?, snapshot: LedgerSnapshot): LedgerCommitOutcome
 }
 
 object LedgerSnapshotCodec {
