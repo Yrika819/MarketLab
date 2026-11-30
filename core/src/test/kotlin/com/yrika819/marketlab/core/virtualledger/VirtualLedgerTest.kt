@@ -562,6 +562,16 @@ class VirtualLedgerTest {
         val duplicateAudit = LedgerAuditor.reconstruct(snap.initialCashJpy, duplicated, snap.cashBalanceJpy, snap.lots, snap.orders.associateBy { it.order.orderId })
         assertFalse(duplicateAudit.valid)
         assertTrue(duplicateAudit.errors.any { it.contains("duplicate") })
+        val malformedOrderJournal = snap.entries.toMutableList()
+        val acceptedIndex = malformedOrderJournal.indexOfFirst { it is LedgerEntry.OrderAccepted }
+        val acceptedEntry = malformedOrderJournal[acceptedIndex] as LedgerEntry.OrderAccepted
+        malformedOrderJournal[acceptedIndex] = acceptedEntry.copy(kind = VirtualOrderKind.LIMIT, triggerPrice = null)
+        val malformedAudit = LedgerAuditor.reconstruct(
+            snap.initialCashJpy, malformedOrderJournal, snap.cashBalanceJpy, snap.lots,
+            snap.orders.associateBy { it.order.orderId },
+        )
+        assertFalse(malformedAudit.valid)
+        assertTrue(malformedAudit.errors.any { it.contains("invalid accepted order") })
     }
 
     @Test

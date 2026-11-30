@@ -22,6 +22,7 @@ internal object LedgerAuditor {
         val stopTriggerQuotes = linkedMapOf<String, String>()
         val settlements = mutableSetOf<String>()
         val triggeredOrders = mutableSetOf<String>()
+        val filledOrderIds = mutableSetOf<String>()
         val timeAdvanceCommands = mutableSetOf<String>()
         var cash = initialCash
         var realized = BigDecimal.ZERO
@@ -46,12 +47,20 @@ internal object LedgerAuditor {
                     if (entry.acceptedElapsedNanos < 0 || entry.acceptedAfterEventOrdinal < 0 || entry.acceptanceOrdinal < 1) errors += "${entry.eventId}: invalid order acceptance cursor"
                     if (entry.expiresAt?.let { it <= entry.acceptedAt } == true) errors += "${entry.eventId}: expiry does not follow acceptance"
                     lastAcceptanceOrdinal = entry.acceptanceOrdinal
-                    orders[entry.orderId] = AcceptedOrder(
-                        VirtualOrder(entry.orderId, entry.pair, entry.action, entry.side, entry.quantity, entry.kind, entry.triggerPrice, entry.expiresAt),
-                        entry.acceptedAt, entry.acceptedElapsedNanos, entry.acceptedAfterEventOrdinal,
-                        entry.acceptanceOrdinal, entry.kind, entry.triggerPrice, entry.expiresAt,
-                        entry.sessionId, entry.source, OrderStatus.ACCEPTED,
-                    )
+                    val acceptedRequest = runCatching {
+                        VirtualOrder(entry.orderId, entry.pair, entry.action, entry.side, entry.quantity, entry.kind, entry.triggerPrice, entry.expiresAt)
+                    }.getOrElse {
+                        errors += "${entry.eventId}: invalid accepted order: ${it.message}"
+                        null
+                    }
+                    if (acceptedRequest != null) {
+                        orders[entry.orderId] = AcceptedOrder(
+                            acceptedRequest,
+                            entry.acceptedAt, entry.acceptedElapsedNanos, entry.acceptedAfterEventOrdinal,
+                            entry.acceptanceOrdinal, entry.kind, entry.triggerPrice, entry.expiresAt,
+                            entry.sessionId, entry.source, OrderStatus.ACCEPTED,
+                        )
+                    }
                 }
                 is LedgerEntry.OrderRejected -> {
                     checkStableBalance(entry)
@@ -67,6 +76,9 @@ internal object LedgerAuditor {
                     checkStableBalance(entry)
                     val order = orders[entry.orderId]
                     if (order == null || !order.status.isPending()) errors += "${entry.eventId}: cancellation references a non-pending order"
+                    if (entry.virtualAt == null || entry.eventCursor == null || entry.eventCursor < 0 ||
+                        (entry.sourceEventId.isNullOrBlank() && entry.commandId.isNullOrBlank())
+                    ) errors += "${entry.eventId}: cancellation has no causal event or command"
                 }
                 is LedgerEntry.OrderStateTransition -> {
                     checkStableBalance(entry)
@@ -75,6 +87,7 @@ internal object LedgerAuditor {
                     else {
                         if (order.status != entry.from) errors += "${entry.eventId}: transition source status differs from reconstructed status"
                         if (!validTransition(entry.from, entry.to, order.order.kind)) errors += "${entry.eventId}: illegal order state transition"
+                        if (entry.to == OrderStatus.FILLED && entry.orderId !in filledOrderIds) errors += "${entry.eventId}: FILLED transition has no fill record"
                         orders[entry.orderId] = order.copy(status = entry.to)
                     }
                     if (entry.virtualAt != null) {
@@ -89,6 +102,7 @@ internal object LedgerAuditor {
                         errors += "${entry.eventId}: trigger has no working STOP order"
                     } else {
                         if (entry.triggerLevel.compareTo(order.order.triggerPrice ?: BigDecimal.ZERO) != 0) errors += "${entry.eventId}: trigger level differs from accepted order"
+                        if (entry.quote.priceIncrement.signum() > 0 && entry.triggerLevel.remainder(entry.quote.priceIncrement).signum() != 0) errors += "${entry.eventId}: trigger level is not aligned to the instrument increment"
                         if (entry.priceSide != executionPriceSide(order.order.action, order.order.side)) errors += "${entry.eventId}: trigger quote side is wrong"
                         if (entry.observedTriggerPrice.compareTo(priceFor(entry.priceSide, entry.quote)) != 0) errors += "${entry.eventId}: observed trigger price differs from quote"
                         if (!triggerSatisfied(order.order, entry.observedTriggerPrice)) errors += "${entry.eventId}: STOP condition was not met"
@@ -105,13 +119,13 @@ internal object LedgerAuditor {
                     val order = orders[entry.orderId]
                     if (order == null || !order.status.isPending()) errors += "${entry.eventId}: expiry references a non-pending order"
                     else if (order.order.expiresAt != entry.expiresAt || entry.virtualAt < entry.expiresAt) errors += "${entry.eventId}: invalid expiry time"
-                    if (entry.eventCursor < 0 || entry.sourceEventId == null && entry.commandId == null) errors += "${entry.eventId}: expiry has no causal command or market event"
+                    if (entry.eventCursor < 0 || entry.sourceEventId.isNullOrBlank() && entry.commandId.isNullOrBlank()) errors += "${entry.eventId}: expiry has no causal command or market event"
                     if (virtualTime?.let { entry.virtualAt < it } == true) errors += "${entry.eventId}: expiry virtual time regressed"
                     virtualTime = maxOf(virtualTime ?: entry.virtualAt, entry.virtualAt)
                 }
                 is LedgerEntry.VirtualTimeAdvanced -> {
                     checkStableBalance(entry)
-                    if (!timeAdvanceCommands.add(entry.commandId)) errors += "${entry.eventId}: virtual time command is duplicated"
+                    if (entry.commandId.isBlank() || !timeAdvanceCommands.add(entry.commandId)) errors += "${entry.eventId}: virtual time command is blank or duplicated"
                     if (entry.eventCursor < 0 || virtualTime?.let { entry.virtualAt < it } == true) errors += "${entry.eventId}: virtual time command regressed or has invalid cursor"
                     virtualTime = maxOf(virtualTime ?: entry.virtualAt, entry.virtualAt)
                 }
@@ -145,8 +159,12 @@ internal object LedgerAuditor {
                         if (request.kind == VirtualOrderKind.STOP && stopTriggerQuotes[entry.orderId] != quote.eventId) errors += "${entry.eventId}: STOP fill quote differs from the triggering quote"
                         if (request.kind == VirtualOrderKind.LIMIT && !orderConditionSatisfied(request, entry.price)) errors += "${entry.eventId}: fill does not satisfy its LIMIT condition"
                         if (request.kind == VirtualOrderKind.LIMIT && !limitNotWorse(request, entry.price)) errors += "${entry.eventId}: LIMIT fill is worse than the accepted limit"
+                        if (request.triggerPrice != null && quote.priceIncrement.signum() > 0 && request.triggerPrice.remainder(quote.priceIncrement).signum() != 0) {
+                            errors += "${entry.eventId}: order price is not aligned to the quote increment"
+                        }
                         val synthetic = com.yrika819.marketlab.core.marketdata.QuoteSource.Synthetic(quote.scenarioId, quote.seed)
                         if (synthetic != order.source || quote.pair != request.pair) errors += "${entry.eventId}: fill crossed source or pair boundary"
+                        if (!filledOrderIds.add(entry.orderId)) errors += "${entry.eventId}: order has more than one fill"
                         if (fills.putIfAbsent(entry.fillId, entry) != null) errors += "${entry.eventId}: duplicate fill ID"
                         if (entry.action == OrderAction.CLOSE) closeRemainingByFill[entry.fillId] = entry.quantity
                         if (entry.action == OrderAction.OPEN) {
