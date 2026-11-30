@@ -112,6 +112,7 @@ class VirtualLedgerProcessRecoveryInstrumentedTest {
     fun pauseAfterRecoveryStartForHostProcessTermination() {
         requireRunStage("interrupt")
         val accountId = accountId("interrupted")
+        android.util.Log.i("MarketLabRecovery", "HOST_INTERRUPT_STAGE_ENTER run=${runId()} account=$accountId pid=${Process.myPid()}")
         val previousProcess = readEvidence("interrupt-prepare", accountId)
         assertNewProcess(previousProcess, "interrupted recovery start")
         val pid = Process.myPid()
@@ -119,6 +120,7 @@ class VirtualLedgerProcessRecoveryInstrumentedTest {
         val db = database(accountId)
         val store = RoomLedgerSnapshotCommitter.withFaultInjector(db) { boundary ->
             if (boundary == LedgerCommitBoundary.AFTER_TRANSACTION_COMMIT) {
+                android.util.Log.i("MarketLabRecovery", "RECOVERY_COMMIT_BOUNDARY_ENTER run=${runId()} account=$accountId pid=$pid")
                 // Reopen the database through an independent Room instance after commit. This
                 // proves the RecoveryStarted row is durable before the test process is killed.
                 val verificationDb = database(accountId)
@@ -130,6 +132,7 @@ class VirtualLedgerProcessRecoveryInstrumentedTest {
                 } finally {
                     verificationDb.close()
                 }
+                android.util.Log.i("MarketLabRecovery", "RECOVERY_COMMIT_INDEPENDENT_READ_OK run=${runId()} account=$accountId")
                 val record = snapshot.inputJournal.lastOrNull()
                 val recovery = record?.payload as? com.yrika819.marketlab.core.virtualledger.LedgerInputPayload.RecoveryStarted
                 if (recovery != null) {
@@ -149,11 +152,13 @@ class VirtualLedgerProcessRecoveryInstrumentedTest {
                             "RecoveryStarted input lacks execution generation"
                         },
                     )
+                    android.util.Log.i("MarketLabRecovery", "RECOVERY_MARKER_PUBLISHED run=${runId()} account=$accountId pid=$pid")
                     android.util.Log.i("MarketLabRecovery", "MARKETLAB_RECOVERY_START_COMMITTED run=${runId()} account=$accountId pid=$pid revision=${snapshot.commitRevision} sequence=${record.sequence}")
                     // Keep the target alive at the exact post-commit/pre-memory-update boundary.
                     // The host verifies this PID is still running, then explicitly force-stops
                     // the app and records that intentional termination separately from a crash.
-                    check(CountDownLatch(1).await(90, TimeUnit.SECONDS)) {
+                    android.util.Log.i("MarketLabRecovery", "RECOVERY_WAITING_FOR_HOST_TERMINATION run=${runId()} pid=$pid")
+                    check(CountDownLatch(1).await(240, TimeUnit.SECONDS)) {
                         "host did not terminate the process at the committed recovery boundary"
                     }
                 }

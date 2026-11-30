@@ -40,7 +40,7 @@ PY
     ;;
   test)
     [[ "$api" == 26 || "$api" == 36 ]] || fail 'test mode requires API 26 or 36'
-    for command in adb python3 timeout grep tee awk sleep find; do require_command "$command"; done
+    for command in adb python3 timeout grep tee awk sleep find ps; do require_command "$command"; done
     mkdir -p "$diagnostics"
     run_id="gh-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-1}-api${api}-$(python3 -c 'import uuid; print(uuid.uuid4().hex[:12])')"
     serial="${ANDROID_SERIAL:-}"
@@ -160,6 +160,40 @@ PY
         "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["commitRevision"])' "$marker")" \
         "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["inputSequence"])' "$marker")" >> "$diagnostics/host-api${api}.txt"
     }
+    capture_interruption_diagnostics() {
+      local label="$1" output status
+      output="$diagnostics/${label}-logcat-api${api}.txt"
+      if timeout 10s "${adb_cmd[@]}" logcat -d -v threadtime > "$output" 2>&1; then
+        :
+      else
+        status=$?
+        printf 'logcat capture failed with exit %s\n' "$status" >> "$output"
+      fi
+      output="$diagnostics/${label}-ps-api${api}.txt"
+      if timeout 5s "${adb_cmd[@]}" shell ps -A > "$output" 2>&1; then
+        :
+      else
+        status=$?
+        printf 'process-list capture failed with exit %s\n' "$status" >> "$output"
+      fi
+    }
+    process_is_running() {
+      local pid="$1" label="$2" output status process_list
+      output="$diagnostics/process-list-${label}-api${api}.txt"
+      if process_list="$(timeout 5s "${adb_cmd[@]}" shell ps -A)"; then
+        :
+      else
+        fail "ADB failed while reading process list at $label"
+      fi
+      printf '%s\n' "$process_list" > "$output"
+      if python3 scripts/formal_android_evidence.py process-present "$pid" "$output" >/dev/null; then
+        return 0
+      else
+        status=$?
+        [[ "$status" -eq 1 ]] || fail "could not parse Android PID column at $label (exit $status)"
+        return 1
+      fi
+    }
     run_stage prepareProcessDeathSnapshot prepare prepare "$(account portfolio)"
     run_stage restoreAfterProcessDeathAndResumeSyntheticSession restart restart-completed "$(account portfolio)"
     run_stage prepareInterruptedRecoverySnapshot interrupt-prepare interrupt-prepare "$(account interrupted)"
@@ -167,7 +201,7 @@ PY
     wait_online
     "${adb_cmd[@]}" shell am force-stop "$app_id"
     interrupt_output="$diagnostics/stage-interrupt-api${api}.txt"
-    timeout --signal=TERM --kill-after=5s 180 "${adb_cmd[@]}" shell am instrument -w -r \
+      timeout --signal=TERM --kill-after=5s 300 "${adb_cmd[@]}" shell am instrument -w -r \
       -e class "$test_class#pauseAfterRecoveryStartForHostProcessTermination" \
       -e marketlab_process_stage interrupt -e marketlab_formal_run_id "$run_id" -e marketlab_api_level "$api" \
       -e marketlab_boot_id "$initial_boot_id" \
@@ -190,15 +224,16 @@ PY
     marker_found=0
     offline_recoveries=0
     marker_classification='marker_missing'
-    for _ in $(seq 1 90); do
+    marker_deadline=$((SECONDS + 150))
+    while (( SECONDS < marker_deadline )); do
       marker_tmp="$marker_path.tmp"
       query_error="$diagnostics/marker-query-error-api${api}.txt"
-      if timeout 5s "${adb_cmd[@]}" exec-out run-as "$app_id" cat "files/marketlab-formal-${run_id}-recovery-start-committed.json" > "$marker_tmp" 2>"$query_error"; then
+      if timeout 2s "${adb_cmd[@]}" exec-out run-as "$app_id" cat "files/marketlab-formal-${run_id}-recovery-start-committed.json" > "$marker_tmp" 2>"$query_error"; then
         marker_status=0
       else
         marker_status=$?
       fi
-      if device_state="$("${adb_cmd[@]}" get-state 2>/dev/null)"; then :; else device_state=''; fi
+      if device_state="$(timeout 2s "${adb_cmd[@]}" get-state 2>/dev/null)"; then :; else device_state=''; fi
       if [[ -z "$device_state" ]]; then
         if device_listing="$(adb devices 2>&1)"; then :; else device_listing=''; fi
         if awk -v serial="$serial" '$1 == serial && $2 == "offline" { found=1 } END { exit !found }' <<<"$device_listing"; then
@@ -227,13 +262,17 @@ PY
       esac
     done
     if [[ "$marker_found" -ne 1 ]]; then
+      capture_interruption_diagnostics 'recovery-marker-timeout'
       cat "$interrupt_output"
       fail "RecoveryStarted marker missing at the bounded deadline (last classification=$marker_classification)"
     fi
     terminated_pid="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["pid"])' "$marker_path")"
     wait_online
-    process_list="$("${adb_cmd[@]}" shell ps -A)"
-    awk -v pid="$terminated_pid" '$1 == pid { found=1 } END { exit !found }' <<<"$process_list" || fail "unexpected process exit before host termination request (pid=$terminated_pid)"
+    if ! process_is_running "$terminated_pid" before-host-stop; then
+      capture_interruption_diagnostics 'recovery-process-exited-early'
+      cat "$interrupt_output"
+      fail "unexpected process exit before host termination request (pid=$terminated_pid)"
+    fi
     "${adb_cmd[@]}" shell am force-stop "$app_id"
     set +e
     wait "$host_pid"
@@ -245,8 +284,7 @@ PY
     grep -q 'MARKETLAB_RECOVERY_START_COMMITTED' "$interrupt_output" && fail 'instrumentation output suggests the target did not terminate at the intended boundary'
     process_gone=0
     for _ in $(seq 1 15); do
-      process_list="$("${adb_cmd[@]}" shell ps -A)"
-      if ! awk -v pid="$terminated_pid" '$1 == pid { found=1 } END { exit !found }' <<<"$process_list"; then
+      if ! process_is_running "$terminated_pid" after-host-stop; then
         process_gone=1
         break
       fi

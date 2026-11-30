@@ -82,6 +82,18 @@ def classify_marker_probe(adb_state: str, command_status: int, stderr: str) -> s
     return "marker_available"
 
 
+def process_list_contains_pid(process_list: str, pid: int) -> bool:
+    lines = [line.split() for line in process_list.splitlines() if line.split()]
+    if not lines:
+        raise ValueError("Android process list is empty")
+    try:
+        pid_column = [column.upper() for column in lines[0]].index("PID")
+    except ValueError as exc:
+        raise ValueError("Android process list has no PID header") from exc
+    expected = str(pid)
+    return any(len(row) > pid_column and row[pid_column] == expected for row in lines[1:])
+
+
 def summarize_xml(paths: list[Path]) -> dict:
     totals = {"tests": 0, "failures": 0, "errors": 0, "skipped": 0}
     executed: list[str] = []
@@ -157,6 +169,9 @@ def main() -> int:
     classify.add_argument("adb_state")
     classify.add_argument("command_status", type=int)
     classify.add_argument("stderr", nargs="?", default="")
+    process = sub.add_parser("process-present")
+    process.add_argument("pid", type=int)
+    process.add_argument("process_list", type=Path)
     args = parser.parse_args()
 
     try:
@@ -170,6 +185,14 @@ def main() -> int:
             print(json.dumps(summary, sort_keys=True))
         elif args.command == "classify-probe":
             print(classify_marker_probe(args.adb_state, args.command_status, args.stderr))
+        elif args.command == "process-present":
+            try:
+                found = process_list_contains_pid(args.process_list.read_text(encoding="utf-8"), args.pid)
+            except ValueError as exc:
+                print(f"formal process-list error: {exc}", file=sys.stderr)
+                return 2
+            print("present" if found else "absent")
+            return 0 if found else 1
         else:
             context = json.loads(args.context.read_text(encoding="utf-8"))
             marker = json.loads(args.marker.read_text(encoding="utf-8"))

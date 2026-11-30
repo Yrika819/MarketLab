@@ -66,6 +66,13 @@ class FormalEvidenceTests(unittest.TestCase):
         self.assertEqual("adb_communication_failure", evidence.classify_marker_probe("", 1, "cannot connect to daemon"))
         self.assertEqual("marker_available", evidence.classify_marker_probe("device", 0, '{"testRunId":"current"}'))
 
+    def test_android_pid_detection_uses_header_column_not_first_field(self):
+        process_list = "USER PID PPID NAME\n5627 81 1 com.marketlab:worker\nrunner 5627 1 com.yrika819.marketlab\n"
+        self.assertTrue(evidence.process_list_contains_pid(process_list, 5627))
+        self.assertFalse(evidence.process_list_contains_pid(process_list, 9999))
+        with self.assertRaisesRegex(ValueError, "no PID header"):
+            evidence.process_list_contains_pid("USER PROCESS\nrunner app\n", 5627)
+
     def test_stage_log_binds_identity_and_rejects_duplicates(self):
         with tempfile.TemporaryDirectory() as directory:
             summary = Path(directory) / "stages.json"
