@@ -19,7 +19,8 @@ data class VirtualInstrument(
 
 enum class PositionSide { LONG, SHORT }
 enum class OrderAction { OPEN, CLOSE }
-enum class OrderStatus { ACCEPTED, FILLED, CANCELLED, REJECTED }
+enum class VirtualOrderKind { MARKET, LIMIT, STOP }
+enum class OrderStatus { ACCEPTED, WORKING, TRIGGERED, FILLED, CANCELLED, EXPIRED, REJECTED }
 enum class ExecutionPriceSide { BID, ASK }
 
 data class VirtualOrder(
@@ -28,11 +29,19 @@ data class VirtualOrder(
     val action: OrderAction,
     val side: PositionSide,
     val quantity: BigDecimal,
+    val kind: VirtualOrderKind = VirtualOrderKind.MARKET,
+    /** Limit or stop level; absent for MARKET. */
+    val triggerPrice: BigDecimal? = null,
+    /** Deterministic simulated expiry instant; no wall-clock timer is used. */
+    val expiresAt: Instant? = null,
 ) {
     init {
         require(orderId.isNotBlank())
         require(quantity.signum() > 0)
         require(quantity.stripTrailingZeros().scale() <= 0) { "Quantity must be a positive whole number of base units" }
+        require(if (kind == VirtualOrderKind.MARKET) triggerPrice == null else triggerPrice?.signum() == 1) {
+            "LIMIT and STOP require a positive trigger price; MARKET does not accept one"
+        }
     }
 }
 
@@ -86,6 +95,9 @@ data class AcceptedOrder(
     val acceptedAfterEventOrdinal: Long,
     /** Monotone ledger-local acceptance order; never derived from the caller's ID. */
     val acceptanceOrdinal: Long,
+    val kind: VirtualOrderKind,
+    val triggerPrice: BigDecimal?,
+    val expiresAt: Instant?,
     val sessionId: String,
     val source: QuoteSource.Synthetic,
     val status: OrderStatus,
@@ -108,6 +120,9 @@ sealed interface LedgerEntry {
         val acceptedElapsedNanos: Long,
         val acceptedAfterEventOrdinal: Long,
         val acceptanceOrdinal: Long,
+        val kind: VirtualOrderKind,
+        val triggerPrice: BigDecimal?,
+        val expiresAt: Instant?,
         val sessionId: String,
         val source: QuoteSource.Synthetic,
         val policyVersion: String,
@@ -127,7 +142,57 @@ sealed interface LedgerEntry {
         override val eventId: String,
         override val orderId: String,
         val reason: String,
-        val sourceEventId: String,
+        val sourceEventId: String?,
+        val commandId: String?,
+        val virtualAt: Instant?,
+        val eventCursor: Long?,
+        override val balanceBefore: BigDecimal,
+        override val balanceAfter: BigDecimal,
+    ) : LedgerEntry
+
+    data class OrderStateTransition(
+        override val eventId: String,
+        override val orderId: String,
+        val from: OrderStatus,
+        val to: OrderStatus,
+        val reason: String,
+        val sourceEventId: String?,
+        val commandId: String?,
+        val virtualAt: Instant?,
+        override val balanceBefore: BigDecimal,
+        override val balanceAfter: BigDecimal,
+    ) : LedgerEntry
+
+    data class OrderTriggered(
+        override val eventId: String,
+        override val orderId: String,
+        val triggerLevel: BigDecimal,
+        val observedTriggerPrice: BigDecimal,
+        val priceSide: ExecutionPriceSide,
+        val quote: SyntheticQuoteIdentity,
+        override val balanceBefore: BigDecimal,
+        override val balanceAfter: BigDecimal,
+    ) : LedgerEntry
+
+    data class OrderExpired(
+        override val eventId: String,
+        override val orderId: String,
+        val expiresAt: Instant,
+        val virtualAt: Instant,
+        val eventCursor: Long,
+        val reason: String,
+        val sourceEventId: String?,
+        val commandId: String?,
+        override val balanceBefore: BigDecimal,
+        override val balanceAfter: BigDecimal,
+    ) : LedgerEntry
+
+    data class VirtualTimeAdvanced(
+        override val eventId: String,
+        override val orderId: String = "",
+        val commandId: String,
+        val virtualAt: Instant,
+        val eventCursor: Long,
         override val balanceBefore: BigDecimal,
         override val balanceAfter: BigDecimal,
     ) : LedgerEntry
@@ -194,6 +259,8 @@ sealed interface LedgerResult {
     data class Rejected(val reason: String, val orderId: String? = null) : LedgerResult
     data class Ignored(val reason: String) : LedgerResult
     data class IntegrityFailure(val reason: String) : LedgerResult
+    data class Cancelled(val orderId: String, val idempotentReplay: Boolean = false) : LedgerResult
+    data class Expired(val orderIds: List<String>, val idempotentReplay: Boolean = false) : LedgerResult
 }
 
 sealed interface MarketEventResult {

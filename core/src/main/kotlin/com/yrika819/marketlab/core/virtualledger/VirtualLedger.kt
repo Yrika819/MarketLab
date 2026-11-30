@@ -38,6 +38,9 @@ class VirtualLedger(
         val marketEventFingerprints: Map<String, String> = emptyMap(),
         val seenSessionIds: Set<String> = emptySet(),
         val nextAcceptanceOrdinal: Long = 1,
+        val commandFingerprints: Map<String, String> = emptyMap(),
+        val commandResults: Map<String, LedgerResult> = emptyMap(),
+        val latestVirtualTime: Instant? = null,
         val halted: Boolean = false,
     )
 
@@ -87,6 +90,11 @@ class VirtualLedger(
         if (oldFeed.lastEventAt?.let { eventAt < it } == true ||
             oldFeed.lastEventElapsedNanos?.let { eventElapsed < it } == true
         ) return MarketEventResult.Rejected("market event clock regressed")
+        val virtualAt = if (event is MarketDataEvent.QuoteReceived) event.quote.marketTime
+            ?: return MarketEventResult.Rejected("quote virtual time is unknown") else eventAt
+        if (state.latestVirtualTime?.let { virtualAt < it } == true) {
+            return MarketEventResult.Rejected("market virtual time regressed")
+        }
         val startsSession = event is MarketDataEvent.ConnectionChanged &&
             event.state == ConnectionState.CONNECTING &&
             (oldFeed.sessionId == null || sessionId != oldFeed.sessionId)
@@ -176,11 +184,33 @@ class VirtualLedger(
             }
         }
 
+        var nextOrders = state.orders
+        var nextEntries = state.entries
+        for (pending in state.orders.values.filter { it.status.isPending() && it.order.expiresAt?.let { expiry -> expiry <= virtualAt } == true }
+            .sortedBy { it.acceptanceOrdinal }
+        ) {
+            val expiry = requireNotNull(pending.order.expiresAt)
+            val expired = LedgerEntry.OrderExpired(
+                eventId = "order:expired:${stable(pending.order.orderId)}:${stable(sourceEventId)}",
+                orderId = pending.order.orderId,
+                expiresAt = expiry,
+                virtualAt = virtualAt,
+                eventCursor = ordinal,
+                reason = "virtual expiry reached before this market event",
+                sourceEventId = sourceEventId,
+                commandId = null,
+                balanceBefore = state.cash,
+                balanceAfter = state.cash,
+            )
+            nextEntries = nextEntries + expired + transitionEntry(
+                pending, OrderStatus.EXPIRED, "virtual expiry reached before this market event", sourceEventId, null, virtualAt,
+            )
+            nextOrders = nextOrders + (pending.order.orderId to pending.copy(status = OrderStatus.EXPIRED))
+        }
+
         val interrupted = startsSession || event is MarketDataEvent.Gap ||
             event is MarketDataEvent.ConnectionChanged && event.state in setOf(ConnectionState.DISCONNECTED, ConnectionState.STOPPED) ||
             event is MarketDataEvent.MarketStatusChanged && event.status == MarketStatus.CLOSED
-        var nextOrders = state.orders
-        var nextEntries = state.entries
         if (interrupted) {
             val reason = when {
                 startsSession -> "market session changed"
@@ -188,17 +218,22 @@ class VirtualLedger(
                 event is MarketDataEvent.ConnectionChanged -> "market connection unavailable"
                 else -> "market closed"
             }
-            val active = state.orders.values.filter { it.status == OrderStatus.ACCEPTED }
+            val active = nextOrders.values.filter { it.status.isPending() }
             for (order in active) {
                 val entry = LedgerEntry.OrderCancelled(
                     eventId = "order:cancel:${stable(order.order.orderId)}:${stable(sourceEventId)}",
                     orderId = order.order.orderId,
                     reason = reason,
                     sourceEventId = sourceEventId,
+                    commandId = null,
+                    virtualAt = virtualAt,
+                    eventCursor = ordinal,
                     balanceBefore = state.cash,
                     balanceAfter = state.cash,
                 )
-                nextEntries = nextEntries + entry
+                nextEntries = nextEntries + entry + transitionEntry(
+                    order, OrderStatus.CANCELLED, reason, sourceEventId, null, virtualAt,
+                )
                 nextOrders = nextOrders + (order.order.orderId to order.copy(status = OrderStatus.CANCELLED))
             }
         }
@@ -212,11 +247,31 @@ class VirtualLedger(
             val readiness = QuoteAvailabilityEvaluator.classify(snapshot, evaluatedAt, evaluatedElapsedNanos, freshnessPolicy)
             if (readiness.availability == QuoteAvailability.AVAILABLE && quote.marketStatus == MarketStatus.OPEN) {
                 val eligibleOrders = nextOrders.values
-                    .filter { it.status == OrderStatus.ACCEPTED }
+                    .filter { it.status.isPending() }
                     .sortedBy { it.acceptanceOrdinal }
                     .filter { isAfterAcceptance(it, quote) }
                 for (accepted in eligibleOrders) {
-                    val order = accepted.order
+                    var current = nextOrders[accepted.order.orderId] ?: accepted
+                    val order = current.order
+                    val price = executionPrice(order.action, order.side, quote)
+                    if (!triggerSatisfied(order, price)) continue
+                    if (order.kind == VirtualOrderKind.STOP) {
+                        val trigger = LedgerEntry.OrderTriggered(
+                            eventId = "order:trigger:${stable(order.orderId)}:${stable(quoteIdentity(quote).eventId)}",
+                            orderId = order.orderId,
+                            triggerLevel = requireNotNull(order.triggerPrice),
+                            observedTriggerPrice = price,
+                            priceSide = executionPriceSide(order.action, order.side),
+                            quote = quoteIdentity(quote),
+                            balanceBefore = nextCash,
+                            balanceAfter = nextCash,
+                        )
+                        nextEntries = nextEntries + trigger + transitionEntry(
+                            current, OrderStatus.TRIGGERED, "stop threshold reached", sourceEventId, null, virtualAt, nextCash,
+                        )
+                        current = current.copy(status = OrderStatus.TRIGGERED)
+                        nextOrders = nextOrders + (order.orderId to current)
+                    }
                     val available = nextLots.filter { it.pair == order.pair && it.side == order.side }
                         .fold(BigDecimal.ZERO) { sum, lot -> sum.add(lot.remainingQuantity) }
                     if (order.action == OrderAction.CLOSE && order.quantity.compareTo(available) > 0) {
@@ -227,8 +282,10 @@ class VirtualLedger(
                             balanceBefore = nextCash,
                             balanceAfter = nextCash,
                         )
-                        nextEntries = nextEntries + rejection
-                        nextOrders = nextOrders + (order.orderId to accepted.copy(status = OrderStatus.REJECTED))
+                        nextEntries = nextEntries + rejection + transitionEntry(
+                            current, OrderStatus.REJECTED, "close quantity is unavailable at the candidate quote", sourceEventId, null, virtualAt, nextCash,
+                        )
+                        nextOrders = nextOrders + (order.orderId to current.copy(status = OrderStatus.REJECTED))
                         continue
                     }
                     val fillId = "fill:${stable(order.orderId)}:${stable(quoteIdentity(quote).eventId)}"
@@ -264,7 +321,7 @@ class VirtualLedger(
                         )
                     } else {
                         val closeResult = try {
-                            closeLots(nextLots, accepted, quote, fillId, nextCash, nextEntries)
+                            closeLots(nextLots, current, quote, fillId, nextCash, nextEntries)
                         } catch (failure: LedgerInvariantException) {
                             val eventId = "integrity-failure:${order.orderId}:${quoteIdentity(quote).eventId}"
                             val violation = LedgerEntry.OrderRejected(
@@ -284,7 +341,10 @@ class VirtualLedger(
                         nextCash = closeResult.cash
                         nextEntries = closeResult.entries
                     }
-                    nextOrders = nextOrders + (order.orderId to accepted.copy(status = OrderStatus.FILLED))
+                    nextEntries = nextEntries + transitionEntry(
+                        current, OrderStatus.FILLED, "eligible synthetic quote filled the order", sourceEventId, null, virtualAt, nextCash,
+                    )
+                    nextOrders = nextOrders + (order.orderId to current.copy(status = OrderStatus.FILLED))
                     filledIds += order.orderId
                 }
             }
@@ -298,6 +358,7 @@ class VirtualLedger(
             feed = nextFeed,
             marketEventFingerprints = state.marketEventFingerprints + (sourceEventId to fingerprint),
             seenSessionIds = if (startsSession) state.seenSessionIds + sessionId else state.seenSessionIds,
+            latestVirtualTime = virtualAt,
         )
         return MarketEventResult.Applied(sourceEventId, filledIds)
     }
@@ -315,6 +376,12 @@ class VirtualLedger(
         }
         if (order.pair != instrument.pair) return LedgerResult.Rejected("order pair does not match instrument", order.orderId)
         if (order.pair.quote != instrument.settlementCurrency) return LedgerResult.Rejected("non-JPY quote currency is unsupported", order.orderId)
+        if (order.triggerPrice?.let { it.remainder(instrument.priceIncrement).signum() != 0 } == true) {
+            return LedgerResult.Rejected("order trigger/limit price is not aligned to the instrument increment", order.orderId)
+        }
+        if (order.expiresAt?.let { it <= acceptedAt } == true) {
+            return LedgerResult.Rejected("virtual expiry must be later than acceptance", order.orderId)
+        }
         val feed = state.feed
         val source = feed.source ?: return LedgerResult.Rejected("synthetic market session has not started", order.orderId)
         val sessionId = feed.sessionId ?: return LedgerResult.Rejected("synthetic market session is unknown", order.orderId)
@@ -344,9 +411,12 @@ class VirtualLedger(
             acceptedElapsedNanos = acceptedElapsedNanos,
             acceptedAfterEventOrdinal = cursor,
             acceptanceOrdinal = state.nextAcceptanceOrdinal,
+            kind = order.kind,
+            triggerPrice = order.triggerPrice,
+            expiresAt = order.expiresAt,
             sessionId = sessionId,
             source = source,
-            status = OrderStatus.ACCEPTED,
+            status = if (order.kind == VirtualOrderKind.MARKET) OrderStatus.ACCEPTED else OrderStatus.WORKING,
         )
         val entry = LedgerEntry.OrderAccepted(
             eventId = "order:accepted:${stable(order.orderId)}",
@@ -359,6 +429,9 @@ class VirtualLedger(
             acceptedElapsedNanos = acceptedElapsedNanos,
             acceptedAfterEventOrdinal = cursor,
             acceptanceOrdinal = accepted.acceptanceOrdinal,
+            kind = order.kind,
+            triggerPrice = order.triggerPrice,
+            expiresAt = order.expiresAt,
             sessionId = sessionId,
             source = source,
             policyVersion = policyVersion,
@@ -367,10 +440,104 @@ class VirtualLedger(
         )
         state = state.copy(
             orders = state.orders + (order.orderId to accepted),
-            entries = state.entries + entry,
+            entries = state.entries + entry + if (accepted.status == OrderStatus.WORKING) listOf(
+                transitionEntry(accepted.copy(status = OrderStatus.ACCEPTED), OrderStatus.WORKING, "limit/stop order entered working state", null, null, acceptedAt),
+            ) else emptyList(),
             nextAcceptanceOrdinal = state.nextAcceptanceOrdinal + 1,
+            latestVirtualTime = maxOf(state.latestVirtualTime ?: acceptedAt, acceptedAt),
         )
         return LedgerResult.Accepted(accepted)
+    }
+
+    /**
+     * Deterministic virtual cancellation. eventCursor must still identify the latest processed
+     * source event, so whichever synchronized command/event runs first determines the race.
+     */
+    @Synchronized
+    fun cancelOrder(orderId: String, commandId: String, virtualAt: Instant, eventCursor: Long): LedgerResult {
+        if (state.halted) return LedgerResult.IntegrityFailure("ledger is halted")
+        if (commandId.isBlank() || orderId.isBlank() || eventCursor < 0) return LedgerResult.Rejected("invalid cancellation command")
+        val fingerprint = "cancel|${stable(orderId)}|$virtualAt|$eventCursor"
+        state.commandFingerprints[commandId]?.let { prior ->
+            if (prior != fingerprint) {
+                haltForConflict("command:$commandId", "command ID was reused with different contents")
+                return LedgerResult.IntegrityFailure("command ID was reused with different contents")
+            }
+            return state.commandResults.getValue(commandId).asIdempotentReplay()
+        }
+        if (eventCursor != state.feed.lastEventOrdinal) return LedgerResult.Rejected("cancellation event cursor is stale")
+        if (state.latestVirtualTime?.let { virtualAt < it } == true) return LedgerResult.Rejected("cancellation virtual time regressed")
+
+        val expired = expireDue(state.orders, state.entries, virtualAt, eventCursor, null, commandId)
+        val target = expired.first[orderId] ?: return LedgerResult.Rejected("order does not exist", orderId)
+        var orders = expired.first
+        var entries = expired.second
+        val result: LedgerResult
+        if (target.status == OrderStatus.EXPIRED) {
+            result = LedgerResult.Expired(listOf(orderId))
+        } else if (!target.status.isPending()) {
+            return LedgerResult.Rejected("order is already ${target.status}", orderId)
+        } else {
+            entries = entries + LedgerEntry.OrderCancelled(
+                eventId = "order:cancel:${stable(orderId)}:${stable(commandId)}",
+                orderId = orderId,
+                reason = "cancelled by virtual command",
+                sourceEventId = null,
+                commandId = commandId,
+                virtualAt = virtualAt,
+                eventCursor = eventCursor,
+                balanceBefore = state.cash,
+                balanceAfter = state.cash,
+            ) + transitionEntry(target, OrderStatus.CANCELLED, "cancelled by virtual command", null, commandId, virtualAt)
+            orders = orders + (orderId to target.copy(status = OrderStatus.CANCELLED))
+            result = LedgerResult.Cancelled(orderId)
+        }
+        state = state.copy(
+            orders = orders,
+            entries = entries,
+            commandFingerprints = state.commandFingerprints + (commandId to fingerprint),
+            commandResults = state.commandResults + (commandId to result),
+            latestVirtualTime = virtualAt,
+        )
+        return result
+    }
+
+    /** Advance only simulated time; pending orders expire in acceptance order. */
+    @Synchronized
+    fun advanceVirtualTime(commandId: String, virtualAt: Instant, eventCursor: Long): LedgerResult {
+        if (state.halted) return LedgerResult.IntegrityFailure("ledger is halted")
+        if (commandId.isBlank() || eventCursor < 0) return LedgerResult.Rejected("invalid virtual-time command")
+        val fingerprint = "advance-time|$virtualAt|$eventCursor"
+        state.commandFingerprints[commandId]?.let { prior ->
+            if (prior != fingerprint) {
+                haltForConflict("command:$commandId", "command ID was reused with different contents")
+                return LedgerResult.IntegrityFailure("command ID was reused with different contents")
+            }
+            return state.commandResults.getValue(commandId).asIdempotentReplay()
+        }
+        if (eventCursor != state.feed.lastEventOrdinal) return LedgerResult.Rejected("virtual-time event cursor is stale")
+        if (state.latestVirtualTime?.let { virtualAt < it } == true) return LedgerResult.Rejected("virtual time regressed")
+
+        val advance = LedgerEntry.VirtualTimeAdvanced(
+            eventId = "time:${stable(commandId)}",
+            commandId = commandId,
+            virtualAt = virtualAt,
+            eventCursor = eventCursor,
+            balanceBefore = state.cash,
+            balanceAfter = state.cash,
+        )
+        val expired = expireDue(state.orders, state.entries + advance, virtualAt, eventCursor, null, commandId)
+        val expiredIds = state.orders.values.filter { it.status.isPending() && it.order.expiresAt?.let { at -> at <= virtualAt } == true }
+            .sortedBy { it.acceptanceOrdinal }.map { it.order.orderId }
+        val result = LedgerResult.Expired(expiredIds)
+        state = state.copy(
+            orders = expired.first,
+            entries = expired.second,
+            commandFingerprints = state.commandFingerprints + (commandId to fingerprint),
+            commandResults = state.commandResults + (commandId to result),
+            latestVirtualTime = virtualAt,
+        )
+        return result
     }
 
     @Synchronized
@@ -443,6 +610,72 @@ class VirtualLedger(
         val cash: BigDecimal,
         val entries: List<LedgerEntry>,
     )
+
+    private fun expireDue(
+        orders: Map<String, AcceptedOrder>,
+        entries: List<LedgerEntry>,
+        virtualAt: Instant,
+        eventCursor: Long,
+        sourceEventId: String?,
+        commandId: String?,
+    ): Pair<Map<String, AcceptedOrder>, List<LedgerEntry>> {
+        var nextOrders = orders
+        var nextEntries = entries
+        for (pending in orders.values.filter { it.status.isPending() && it.order.expiresAt?.let { at -> at <= virtualAt } == true }
+            .sortedBy { it.acceptanceOrdinal }
+        ) {
+            val expiry = requireNotNull(pending.order.expiresAt)
+            val key = sourceEventId ?: commandId ?: "time:$eventCursor"
+            nextEntries = nextEntries + LedgerEntry.OrderExpired(
+                eventId = "order:expired:${stable(pending.order.orderId)}:${stable(key)}",
+                orderId = pending.order.orderId,
+                expiresAt = expiry,
+                virtualAt = virtualAt,
+                eventCursor = eventCursor,
+                reason = "virtual expiry reached before later order processing",
+                sourceEventId = sourceEventId,
+                commandId = commandId,
+                balanceBefore = state.cash,
+                balanceAfter = state.cash,
+            ) + transitionEntry(pending, OrderStatus.EXPIRED, "virtual expiry reached", sourceEventId, commandId, virtualAt)
+            nextOrders = nextOrders + (pending.order.orderId to pending.copy(status = OrderStatus.EXPIRED))
+        }
+        return nextOrders to nextEntries
+    }
+
+    private fun transitionEntry(
+        order: AcceptedOrder,
+        to: OrderStatus,
+        reason: String,
+        sourceEventId: String?,
+        commandId: String?,
+        virtualAt: Instant?,
+        balance: BigDecimal = state.cash,
+    ) = LedgerEntry.OrderStateTransition(
+        eventId = "order:transition:${stable(order.order.orderId)}:${order.status}->${to}:${stable(sourceEventId ?: commandId ?: virtualAt.toString())}",
+        orderId = order.order.orderId,
+        from = order.status,
+        to = to,
+        reason = reason,
+        sourceEventId = sourceEventId,
+        commandId = commandId,
+        virtualAt = virtualAt,
+        balanceBefore = balance,
+        balanceAfter = balance,
+    )
+
+    private fun triggerSatisfied(order: VirtualOrder, quoteSidePrice: BigDecimal): Boolean {
+        if (order.kind == VirtualOrderKind.MARKET) return true
+        val level = order.triggerPrice ?: return false
+        val isBuy = executionPriceSide(order.action, order.side) == ExecutionPriceSide.ASK
+        return when (order.kind) {
+            VirtualOrderKind.MARKET -> true
+            VirtualOrderKind.LIMIT -> if (isBuy) quoteSidePrice <= level else quoteSidePrice >= level
+            VirtualOrderKind.STOP -> if (isBuy) quoteSidePrice >= level else quoteSidePrice <= level
+        }
+    }
+
+    private fun OrderStatus.isPending() = this in setOf(OrderStatus.ACCEPTED, OrderStatus.WORKING, OrderStatus.TRIGGERED)
 
     private fun closeLots(
         lots: List<VirtualLot>,
@@ -629,7 +862,19 @@ class VirtualLedger(
 
     private fun sameOrder(left: VirtualOrder, right: VirtualOrder): Boolean =
         left.orderId == right.orderId && left.pair == right.pair && left.action == right.action &&
-            left.side == right.side && left.quantity.compareTo(right.quantity) == 0
+            left.side == right.side && left.quantity.compareTo(right.quantity) == 0 && left.kind == right.kind &&
+            compareNullable(left.triggerPrice, right.triggerPrice) && left.expiresAt == right.expiresAt
+
+    private fun compareNullable(left: BigDecimal?, right: BigDecimal?) = when {
+        left == null || right == null -> left == right
+        else -> left.compareTo(right) == 0
+    }
+
+    private fun LedgerResult.asIdempotentReplay(): LedgerResult = when (this) {
+        is LedgerResult.Cancelled -> copy(idempotentReplay = true)
+        is LedgerResult.Expired -> copy(idempotentReplay = true)
+        else -> this
+    }
 
     private fun unrealizedForLot(lot: VirtualLot, markPrice: BigDecimal): BigDecimal =
         if (lot.side == PositionSide.LONG) markPrice.subtract(lot.entryPrice).multiply(lot.remainingQuantity)

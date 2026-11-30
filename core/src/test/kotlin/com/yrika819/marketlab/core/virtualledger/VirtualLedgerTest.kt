@@ -583,6 +583,196 @@ class VirtualLedgerTest {
     }
 
     @Test
+    fun limitBuyWaitsForAskThresholdAndFillsAtObservedNoWorsePrice() {
+        val h = Harness()
+        assertTrue(h.accept(open("buy-limit", "10", PositionSide.LONG, VirtualOrderKind.LIMIT, "150.000")) is LedgerResult.Accepted)
+        assertEquals(OrderStatus.WORKING, h.ledger.snapshot().orders.single().status)
+        assertTrue(applied(h.quote("149.998", "150.002")).filledOrderIds.isEmpty())
+        assertTrue(applied(h.quote("149.997", "150.001")).filledOrderIds.isEmpty())
+        assertEquals(listOf("buy-limit"), applied(h.quote("149.996", "149.998")).filledOrderIds)
+        val fill = h.ledger.snapshot().entries.filterIsInstance<LedgerEntry.Fill>().single()
+        assertEquals(ExecutionPriceSide.ASK, fill.priceSide)
+        assertEquals(bd("149.998"), fill.price) // improvement comes from the observed synthetic Ask
+        assertTrue(h.ledger.audit().valid)
+    }
+
+    @Test
+    fun sellLimitUsesBidAndFillsAtTheFirstQualifyingQuote() {
+        val h = Harness()
+        assertTrue(h.accept(open("sell-limit", "10", PositionSide.SHORT, VirtualOrderKind.LIMIT, "150.000")) is LedgerResult.Accepted)
+        assertTrue(applied(h.quote("149.998", "150.002")).filledOrderIds.isEmpty())
+        assertEquals(listOf("sell-limit"), applied(h.quote("150.000", "150.002")).filledOrderIds)
+        val fill = h.ledger.snapshot().entries.filterIsInstance<LedgerEntry.Fill>().single()
+        assertEquals(ExecutionPriceSide.BID, fill.priceSide)
+        assertEquals(bd("150.000"), fill.price)
+    }
+
+    @Test
+    fun buyStopRecordsTriggerSeparatelyAndFillsAtObservedAskAfterGapThrough() {
+        val h = Harness()
+        assertTrue(h.accept(open("buy-stop", "10", PositionSide.LONG, VirtualOrderKind.STOP, "150.010")) is LedgerResult.Accepted)
+        assertTrue(applied(h.quote("150.007", "150.009")).filledOrderIds.isEmpty())
+        assertEquals(listOf("buy-stop"), applied(h.quote("150.002", "150.011")).filledOrderIds)
+        val entry = h.ledger.snapshot().entries
+        val trigger = entry.filterIsInstance<LedgerEntry.OrderTriggered>().single()
+        val fill = entry.filterIsInstance<LedgerEntry.Fill>().single()
+        assertEquals(bd("150.010"), trigger.triggerLevel)
+        assertEquals(bd("150.011"), trigger.observedTriggerPrice)
+        assertEquals(bd("150.011"), fill.price) // never fabricated at the stop level
+        assertEquals(trigger.quote.eventId, fill.quote.eventId)
+        assertTrue(h.ledger.audit().valid)
+    }
+
+    @Test
+    fun sellStopUsesBidAndWideSpreadCanTriggerBuyStop() {
+        val sell = Harness()
+        assertTrue(sell.accept(open("sell-stop", "1", PositionSide.SHORT, VirtualOrderKind.STOP, "149.990")) is LedgerResult.Accepted)
+        assertTrue(applied(sell.quote("149.991", "150.005")).filledOrderIds.isEmpty())
+        assertEquals(listOf("sell-stop"), applied(sell.quote("149.989", "150.020")).filledOrderIds)
+        assertEquals(bd("149.989"), sell.ledger.snapshot().entries.filterIsInstance<LedgerEntry.Fill>().single().price)
+
+        val wide = Harness()
+        assertTrue(wide.accept(open("spread-stop", "1", PositionSide.LONG, VirtualOrderKind.STOP, "150.005")) is LedgerResult.Accepted)
+        assertEquals(listOf("spread-stop"), applied(wide.quote("149.997", "150.006")).filledOrderIds)
+        assertEquals(ExecutionPriceSide.ASK, wide.ledger.snapshot().entries.filterIsInstance<LedgerEntry.OrderTriggered>().single().priceSide)
+    }
+
+    @Test
+    fun closeLimitAndCloseStopUseTheOppositePositionExecutionSides() {
+        val long = Harness()
+        assertTrue(long.accept(open("long-position", "2", PositionSide.LONG)) is LedgerResult.Accepted)
+        applied(long.quote("150.001", "150.003"))
+        assertTrue(long.accept(close("long-limit-close", "2", PositionSide.LONG, VirtualOrderKind.LIMIT, "150.010")) is LedgerResult.Accepted)
+        assertTrue(applied(long.quote("150.009", "150.020")).filledOrderIds.isEmpty())
+        assertEquals(listOf("long-limit-close"), applied(long.quote("150.011", "150.022")).filledOrderIds)
+        assertEquals(ExecutionPriceSide.BID, long.ledger.snapshot().entries.filterIsInstance<LedgerEntry.Fill>().last().priceSide)
+
+        val short = Harness()
+        assertTrue(short.accept(open("short-position", "2", PositionSide.SHORT)) is LedgerResult.Accepted)
+        applied(short.quote("150.001", "150.003"))
+        assertTrue(short.accept(close("short-stop-close", "2", PositionSide.SHORT, VirtualOrderKind.STOP, "150.010")) is LedgerResult.Accepted)
+        assertTrue(applied(short.quote("150.004", "150.009")).filledOrderIds.isEmpty())
+        assertEquals(listOf("short-stop-close"), applied(short.quote("150.002", "150.011")).filledOrderIds)
+        assertEquals(ExecutionPriceSide.ASK, short.ledger.snapshot().entries.filterIsInstance<LedgerEntry.Fill>().last().priceSide)
+        assertTrue(long.ledger.audit().valid)
+        assertTrue(short.ledger.audit().valid)
+    }
+
+    @Test
+    fun cancellationIsSerializedIdempotentAndPreventsLaterFill() {
+        val h = Harness()
+        assertTrue(h.accept(open("cancel-limit", "1", PositionSide.LONG, VirtualOrderKind.LIMIT, "149.990")) is LedgerResult.Accepted)
+        val cursor = h.currentOrdinal()
+        val cancelled = h.ledger.cancelOrder("cancel-limit", "cancel-command-1", h.marketTime, cursor)
+        assertEquals(LedgerResult.Cancelled("cancel-limit"), cancelled)
+        assertEquals(LedgerResult.Cancelled("cancel-limit", idempotentReplay = true), h.ledger.cancelOrder("cancel-limit", "cancel-command-1", h.marketTime, cursor))
+        assertEquals(OrderStatus.CANCELLED, h.ledger.snapshot().orders.single().status)
+        assertTrue(applied(h.quote("149.980", "149.981")).filledOrderIds.isEmpty())
+        assertEquals(1, h.ledger.snapshot().entries.filterIsInstance<LedgerEntry.OrderCancelled>().size)
+        assertTrue(h.ledger.audit().valid)
+    }
+
+    @Test
+    fun cancellationAfterQuoteFillAndStaleCursorCannotRewriteOutcome() {
+        val filled = Harness()
+        assertTrue(filled.accept(open("filled-limit", "1", PositionSide.LONG, VirtualOrderKind.LIMIT, "150.010")) is LedgerResult.Accepted)
+        val cursor = filled.currentOrdinal()
+        assertEquals(listOf("filled-limit"), applied(filled.quote("150.001", "150.003")).filledOrderIds)
+        assertTrue(filled.ledger.cancelOrder("filled-limit", "too-late", filled.marketTime, cursor) is LedgerResult.Rejected)
+        assertEquals(0, filled.ledger.snapshot().entries.filterIsInstance<LedgerEntry.OrderCancelled>().size)
+
+        val stale = Harness()
+        assertTrue(stale.accept(open("stale-cancel", "1", PositionSide.LONG, VirtualOrderKind.LIMIT, "149.990")) is LedgerResult.Accepted)
+        val oldCursor = stale.currentOrdinal()
+        applied(stale.quote("149.998", "150.002"))
+        assertTrue(stale.ledger.cancelOrder("stale-cancel", "stale-cursor", stale.marketTime, oldCursor) is LedgerResult.Rejected)
+        assertEquals(OrderStatus.WORKING, stale.ledger.snapshot().orders.single().status)
+    }
+
+    @Test
+    fun virtualExpiryAtEqualTimeWinsBeforeQuoteAndCannotRevive() {
+        val h = Harness()
+        val expires = h.marketTime.plusSeconds(5)
+        assertTrue(h.accept(open("expires-on-touch", "1", PositionSide.LONG, VirtualOrderKind.LIMIT, "149.990", expires)) is LedgerResult.Accepted)
+        val result = h.quote("149.980", "149.981", at = expires)
+        assertTrue(applied(result).filledOrderIds.isEmpty())
+        assertEquals(OrderStatus.EXPIRED, h.ledger.snapshot().orders.single().status)
+        assertEquals(expires, h.ledger.snapshot().entries.filterIsInstance<LedgerEntry.OrderExpired>().single().virtualAt)
+        assertTrue(applied(h.quote("149.970", "149.971", at = expires.plusSeconds(1))).filledOrderIds.isEmpty())
+        assertTrue(h.ledger.audit().valid)
+    }
+
+    @Test
+    fun explicitVirtualTimeExpiryIsOrderedAndIdempotent() {
+        val h = Harness()
+        val expiry = h.marketTime.plusSeconds(5)
+        assertTrue(h.accept(open("expire-z", "1", PositionSide.LONG, VirtualOrderKind.STOP, "151.000", expiry)) is LedgerResult.Accepted)
+        assertTrue(h.accept(open("expire-a", "1", PositionSide.LONG, VirtualOrderKind.LIMIT, "149.000", expiry.plusSeconds(1))) is LedgerResult.Accepted)
+        val cursor = h.currentOrdinal()
+        assertEquals(LedgerResult.Expired(emptyList()), h.ledger.advanceVirtualTime("advance-before", expiry.minusNanos(1), cursor))
+        assertTrue(h.ledger.snapshot().orders.all { it.status == OrderStatus.WORKING })
+        val first = h.ledger.advanceVirtualTime("advance-command", expiry, cursor)
+        assertEquals(LedgerResult.Expired(listOf("expire-z")), first)
+        assertEquals(LedgerResult.Expired(listOf("expire-z"), idempotentReplay = true), h.ledger.advanceVirtualTime("advance-command", expiry, cursor))
+        assertEquals(OrderStatus.EXPIRED, h.ledger.snapshot().orders.single { it.order.orderId == "expire-z" }.status)
+        assertEquals(OrderStatus.WORKING, h.ledger.snapshot().orders.single { it.order.orderId == "expire-a" }.status)
+        assertEquals(LedgerResult.Expired(listOf("expire-a")), h.ledger.advanceVirtualTime("advance-after", expiry.plusSeconds(1), cursor))
+        assertEquals(3, h.ledger.snapshot().entries.filterIsInstance<LedgerEntry.VirtualTimeAdvanced>().size)
+        assertTrue(h.ledger.snapshot().orders.all { it.status == OrderStatus.EXPIRED })
+        assertTrue(h.ledger.audit().valid)
+        assertTrue(h.ledger.advanceVirtualTime("reused-command", expiry.plusSeconds(1), cursor) is LedgerResult.Expired)
+        assertTrue(h.ledger.advanceVirtualTime("reused-command", expiry.plusSeconds(2), cursor) is LedgerResult.IntegrityFailure)
+        assertTrue(h.ledger.snapshot().halted)
+    }
+
+    @Test
+    fun gapCancelsWorkingOrderAndBadLimitIncrementIsRejected() {
+        val h = Harness()
+        val before = h.ledger.snapshot()
+        assertTrue(h.accept(open("bad-limit", "1", PositionSide.LONG, VirtualOrderKind.LIMIT, "150.0005")) is LedgerResult.Rejected)
+        assertEquals(before.entries, h.ledger.snapshot().entries)
+        assertTrue(h.accept(open("gap-limit", "1", PositionSide.LONG, VirtualOrderKind.LIMIT, "149.990")) is LedgerResult.Accepted)
+        assertTrue(h.gap() is MarketEventResult.Applied)
+        assertEquals(OrderStatus.CANCELLED, h.ledger.snapshot().orders.single().status)
+        assertTrue(applied(h.quote("149.980", "149.981")).filledOrderIds.isEmpty())
+    }
+
+    @Test
+    fun multipleWaitingLimitClosesUseAcceptanceOrderAndRejectTheWholeExcessOrder() {
+        val h = Harness()
+        assertTrue(h.accept(open("lots", "10", PositionSide.LONG)) is LedgerResult.Accepted)
+        applied(h.quote("150.001", "150.003"))
+        assertTrue(h.accept(close("Z-first-close", "6", PositionSide.LONG, VirtualOrderKind.LIMIT, "150.010")) is LedgerResult.Accepted)
+        assertTrue(h.accept(close("A-second-close", "6", PositionSide.LONG, VirtualOrderKind.LIMIT, "150.010")) is LedgerResult.Accepted)
+        val result = applied(h.quote("150.011", "150.020"))
+        assertEquals(listOf("Z-first-close"), result.filledOrderIds)
+        assertEquals(OrderStatus.FILLED, h.ledger.snapshot().orders.single { it.order.orderId == "Z-first-close" }.status)
+        assertEquals(OrderStatus.REJECTED, h.ledger.snapshot().orders.single { it.order.orderId == "A-second-close" }.status)
+        assertEquals(bd("4"), h.ledger.snapshot().lots.single().remainingQuantity)
+        assertTrue(h.ledger.audit().valid)
+    }
+
+    @Test
+    fun typedOrderReplayIsDeterministicAndConflictingOrderIdDoesNotChangeRequest() {
+        fun replay(): LedgerSnapshot {
+            val h = Harness()
+            assertTrue(h.accept(open("replay-limit", "3", PositionSide.LONG, VirtualOrderKind.LIMIT, "149.990")) is LedgerResult.Accepted)
+            applied(h.quote("149.980", "149.989"))
+            assertTrue(h.accept(open("replay-stop", "2", PositionSide.SHORT, VirtualOrderKind.STOP, "149.970")) is LedgerResult.Accepted)
+            applied(h.quote("149.969", "149.980"))
+            return h.ledger.snapshot()
+        }
+        assertEquals(replay(), replay())
+
+        val h = Harness()
+        val accepted = h.accept(open("kind-conflict", "1", PositionSide.LONG, VirtualOrderKind.LIMIT, "149.990")) as LedgerResult.Accepted
+        val conflict = h.accept(open("kind-conflict", "1", PositionSide.LONG, VirtualOrderKind.STOP, "149.990"))
+        assertTrue(conflict is LedgerResult.IntegrityFailure)
+        assertEquals(OrderStatus.WORKING, accepted.order.status)
+        assertTrue(h.ledger.snapshot().halted)
+    }
+
+    @Test
     fun identicalReplayProducesIdenticalAppendOnlyLedgerAndBalances() {
         val first = Harness()
         val second = Harness()
@@ -597,11 +787,23 @@ class VirtualLedgerTest {
         assertEquals(first.ledger.snapshot().entries.map { it.eventId }.distinct().size, first.ledger.snapshot().entries.size)
     }
 
-    private fun open(id: String, quantity: String, side: PositionSide) =
-        VirtualOrder(id, CurrencyPair.of("EUR", "JPY"), OrderAction.OPEN, side, bd(quantity))
+    private fun open(
+        id: String,
+        quantity: String,
+        side: PositionSide,
+        kind: VirtualOrderKind = VirtualOrderKind.MARKET,
+        triggerPrice: String? = null,
+        expiresAt: Instant? = null,
+    ) = VirtualOrder(id, CurrencyPair.of("EUR", "JPY"), OrderAction.OPEN, side, bd(quantity), kind, triggerPrice?.let(::bd), expiresAt)
 
-    private fun close(id: String, quantity: String, side: PositionSide) =
-        VirtualOrder(id, CurrencyPair.of("EUR", "JPY"), OrderAction.CLOSE, side, bd(quantity))
+    private fun close(
+        id: String,
+        quantity: String,
+        side: PositionSide,
+        kind: VirtualOrderKind = VirtualOrderKind.MARKET,
+        triggerPrice: String? = null,
+        expiresAt: Instant? = null,
+    ) = VirtualOrder(id, CurrencyPair.of("EUR", "JPY"), OrderAction.CLOSE, side, bd(quantity), kind, triggerPrice?.let(::bd), expiresAt)
 
     private fun applied(result: MarketEventResult): MarketEventResult.Applied = result as? MarketEventResult.Applied
         ?: error("expected applied market event, got $result")
