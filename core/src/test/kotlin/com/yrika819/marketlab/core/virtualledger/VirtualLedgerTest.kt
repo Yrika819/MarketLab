@@ -1002,6 +1002,43 @@ class VirtualLedgerTest {
         assertFalse(audit(cancelledAfterFill).valid)
     }
 
+    @Test
+    fun auditorRejectsOrderKindTransitionAndMismatchedTerminalEvidence() {
+        fun audit(snapshot: LedgerSnapshot, entries: List<LedgerEntry>) = LedgerAuditor.reconstruct(
+            snapshot.initialCashJpy, entries, snapshot.cashBalanceJpy, snapshot.lots,
+            snapshot.orders.associateBy { it.order.orderId },
+        )
+
+        val stop = Harness()
+        assertTrue(stop.accept(open("audit-stop-transition", "1", PositionSide.LONG, VirtualOrderKind.STOP, "151.000")) is LedgerResult.Accepted)
+        val stopSnapshot = stop.ledger.snapshot()
+        val workingIndex = stopSnapshot.entries.indexOfFirst {
+            it is LedgerEntry.OrderStateTransition && it.to == OrderStatus.WORKING
+        }
+        val working = stopSnapshot.entries[workingIndex] as LedgerEntry.OrderStateTransition
+        val illegalStopFill = stopSnapshot.entries.toMutableList().also {
+            it[workingIndex] = working.copy(to = OrderStatus.FILLED)
+        }
+        assertFalse(audit(stopSnapshot, illegalStopFill).valid)
+
+        val cancelled = Harness()
+        assertTrue(cancelled.accept(open("audit-cancel-evidence", "1", PositionSide.LONG, VirtualOrderKind.LIMIT, "149.000")) is LedgerResult.Accepted)
+        cancelled.ledger.cancelOrder("audit-cancel-evidence", "audit-cancel-command", cancelled.marketTime, cancelled.currentCursor())
+        val cancelledSnapshot = cancelled.ledger.snapshot()
+        val cancelledIndex = cancelledSnapshot.entries.indexOfFirst {
+            it is LedgerEntry.OrderStateTransition && it.to == OrderStatus.CANCELLED
+        }
+        val cancelledTransition = cancelledSnapshot.entries[cancelledIndex] as LedgerEntry.OrderStateTransition
+        val wrongCause = cancelledSnapshot.entries.toMutableList().also {
+            it[cancelledIndex] = cancelledTransition.copy(commandId = "different-command")
+        }
+        assertFalse(audit(cancelledSnapshot, wrongCause).valid)
+        val wrongTime = cancelledSnapshot.entries.toMutableList().also {
+            it[cancelledIndex] = cancelledTransition.copy(virtualAt = cancelledTransition.virtualAt!!.plusNanos(1))
+        }
+        assertFalse(audit(cancelledSnapshot, wrongTime).valid)
+    }
+
     private fun open(
         id: String,
         quantity: String,
