@@ -807,6 +807,66 @@ class VirtualLedgerTest {
     }
 
     @Test
+    fun unifiedInputJournalReplaysAccountCreationMarketOrdersAndCancellationExactly() {
+        val h = Harness()
+        val initial = h.ledger.snapshot()
+        assertEquals(LedgerInputPayload.AccountCreated(initial.accountConfiguration), initial.inputJournal.first().payload)
+        assertEquals(1L, initial.inputJournal.first().sequence)
+
+        assertTrue(h.accept(open("journal-open", "10", PositionSide.LONG)) is LedgerResult.Accepted)
+        val afterSubmit = h.ledger.snapshot().inputJournal
+        val idempotent = h.accept(open("journal-open", "10", PositionSide.LONG))
+        assertTrue("same-context retry should return the committed acceptance: $idempotent", idempotent is LedgerResult.Accepted)
+        assertEquals("idempotent command replay must not append a second committed input", afterSubmit, h.ledger.snapshot().inputJournal)
+        val invalidTrigger = open("journal-rejected", "1", PositionSide.LONG, VirtualOrderKind.LIMIT, "149.9905")
+        assertTrue(h.accept(invalidTrigger) is LedgerResult.Rejected)
+        assertEquals("rejected command must not enter the committed state log", afterSubmit, h.ledger.snapshot().inputJournal)
+        applied(h.quote("150.001", "150.003"))
+        assertTrue(h.accept(close("journal-partial-close", "4", PositionSide.LONG)) is LedgerResult.Accepted)
+        applied(h.quote("150.004", "150.006"))
+        assertTrue(h.accept(open("journal-pending", "1", PositionSide.SHORT, VirtualOrderKind.LIMIT, "151.000")) is LedgerResult.Accepted)
+        val cursor = h.currentCursor()
+        val virtualAt = h.marketTime.plusSeconds(10)
+        assertTrue(h.ledger.cancelOrder("journal-pending", "journal-cancel", virtualAt, cursor) is LedgerResult.Cancelled)
+
+        val snapshot = h.ledger.snapshot()
+        assertEquals(snapshot.inputJournal.indices.map { it + 1L }, snapshot.inputJournal.map { it.sequence })
+        assertTrue(snapshot.inputJournal.any { it.payload is LedgerInputPayload.SyntheticMarketEvent })
+        assertTrue(snapshot.inputJournal.any { it.payload is LedgerInputPayload.OrderSubmitted })
+        assertTrue(snapshot.inputJournal.any { it.payload is LedgerInputPayload.OrderCancellationRequested })
+        val replay = VirtualLedger.replay(snapshot)
+        assertTrue("replay errors: ${replay.errors}", replay.valid)
+        assertEquals(snapshot, replay.rebuiltSnapshot)
+        assertTrue(replay.audit?.valid == true)
+    }
+
+    @Test
+    fun fullReplayRejectsInputSequencePayloadAndCheckpointTampering() {
+        val h = Harness()
+        assertTrue(h.accept(open("tamper-open", "2", PositionSide.LONG)) is LedgerResult.Accepted)
+        applied(h.quote("150.001", "150.003"))
+        val snapshot = h.ledger.snapshot()
+        assertTrue(VirtualLedger.replay(snapshot).valid)
+
+        val swapped = snapshot.copy(inputJournal = snapshot.inputJournal.toMutableList().also { records ->
+            val second = records[1]
+            records[1] = records[2]
+            records[2] = second
+        })
+        assertFalse(VirtualLedger.replay(swapped).valid)
+
+        val alteredInput = snapshot.copy(inputJournal = snapshot.inputJournal.toMutableList().also { records ->
+            val index = records.indexOfFirst { it.payload is LedgerInputPayload.OrderSubmitted }
+            val record = records[index]
+            val submitted = record.payload as LedgerInputPayload.OrderSubmitted
+            records[index] = record.copy(payload = submitted.copy(order = submitted.order.copy(quantity = bd("3"))))
+        })
+        assertFalse(VirtualLedger.replay(alteredInput).valid)
+
+        assertFalse(VirtualLedger.replay(snapshot.copy(cashBalanceJpy = snapshot.cashBalanceJpy.add(BigDecimal.ONE))).valid)
+    }
+
+    @Test
     fun virtualTimeIsIndependentAndAcceptanceAdvancesTimeAtomically() {
         val h = Harness()
         val expiry = h.marketTime.plusSeconds(5)
@@ -1143,6 +1203,8 @@ class VirtualLedgerTest {
         assertTrue(requireNotNull(durable).entries.any {
             it is LedgerEntry.OrderCancelled && it.commandId?.startsWith("recovery-cancel:") == true
         })
+        val recoveredSnapshot = requireNotNull(durable)
+        assertTrue("recovery input log must independently replay: ${VirtualLedger.replay(recoveredSnapshot).errors}", VirtualLedger.replay(recoveredSnapshot).valid)
     }
 
     @Test

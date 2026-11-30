@@ -9,7 +9,6 @@ import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.RoomDatabase
 import androidx.room.migration.Migration
-import com.yrika819.marketlab.core.marketdata.MarketDataEvent
 import com.yrika819.marketlab.core.virtualledger.LEDGER_POLICY_VERSION
 import com.yrika819.marketlab.core.virtualledger.LEDGER_SCHEMA_VERSION
 import com.yrika819.marketlab.core.virtualledger.LedgerEntry
@@ -17,6 +16,11 @@ import com.yrika819.marketlab.core.virtualledger.LedgerCommitOutcome
 import com.yrika819.marketlab.core.virtualledger.LedgerSnapshot
 import com.yrika819.marketlab.core.virtualledger.LedgerSnapshotCodec
 import com.yrika819.marketlab.core.virtualledger.LedgerSnapshotCommitter
+import com.yrika819.marketlab.core.virtualledger.LedgerInputRecord
+import com.yrika819.marketlab.core.virtualledger.LedgerInputPayload
+import com.yrika819.marketlab.core.virtualledger.LedgerInputResult
+import com.yrika819.marketlab.core.virtualledger.LedgerInputCommitState
+import com.yrika819.marketlab.core.virtualledger.stableType
 import com.yrika819.marketlab.core.marketdata.FreshnessPolicy
 import com.yrika819.marketlab.core.virtualledger.VirtualInstrument
 import com.yrika819.marketlab.core.virtualledger.VirtualLedger
@@ -31,6 +35,7 @@ data class LedgerCheckpointEntity(
     val policyVersion: String,
     val revision: Long,
     val lastSequence: Long,
+    val lastInputSequence: Long,
     val snapshotJson: String,
 )
 
@@ -49,14 +54,15 @@ data class LedgerJournalEntity(
 )
 
 @Entity(
-    tableName = "synthetic_input_journal",
+    tableName = "ledger_input_journal",
     primaryKeys = ["accountId", "sequence"],
-    indices = [Index(value = ["accountId", "eventId"], unique = true)],
+    indices = [Index(value = ["accountId", "inputId"], unique = true)],
 )
-data class SyntheticInputEntity(
+data class LedgerInputEntity(
     val accountId: String,
     val sequence: Long,
-    val eventId: String,
+    val inputId: String,
+    val inputKind: String,
     val schemaVersion: Int,
     val policyVersion: String,
     val payloadJson: String,
@@ -73,28 +79,29 @@ interface VirtualLedgerDao {
     @Insert
     fun insertCheckpoint(value: LedgerCheckpointEntity)
 
-    @Query("UPDATE ledger_checkpoint SET policyVersion = :policyVersion, revision = :newRevision, lastSequence = :lastSequence, snapshotJson = :snapshotJson WHERE accountId = :accountId AND revision = :expectedRevision")
+    @Query("UPDATE ledger_checkpoint SET policyVersion = :policyVersion, revision = :newRevision, lastSequence = :lastSequence, lastInputSequence = :lastInputSequence, snapshotJson = :snapshotJson WHERE accountId = :accountId AND revision = :expectedRevision")
     fun updateCheckpointIfRevision(
         accountId: String,
         expectedRevision: Long,
         newRevision: Long,
         policyVersion: String,
         lastSequence: Long,
+        lastInputSequence: Long,
         snapshotJson: String,
     ): Int
 
     @Insert
     fun insertJournal(values: List<LedgerJournalEntity>)
 
-    @Query("SELECT * FROM synthetic_input_journal WHERE accountId = :accountId ORDER BY sequence")
-    fun inputs(accountId: String): List<SyntheticInputEntity>
+    @Query("SELECT * FROM ledger_input_journal WHERE accountId = :accountId ORDER BY sequence")
+    fun inputs(accountId: String): List<LedgerInputEntity>
 
     @Insert
-    fun insertInputs(values: List<SyntheticInputEntity>)
+    fun insertInputs(values: List<LedgerInputEntity>)
 }
 
 @Database(
-    entities = [LedgerCheckpointEntity::class, LedgerJournalEntity::class, SyntheticInputEntity::class],
+    entities = [LedgerCheckpointEntity::class, LedgerJournalEntity::class, LedgerInputEntity::class],
     version = 1,
     exportSchema = true,
 )
@@ -121,10 +128,31 @@ class LedgerAccountUnavailableException(message: String) : IllegalStateException
  * Commits immutable ledger suffixes and the exact checkpoint in one SQLite transaction. The
  * core publishes its candidate snapshot only after this method returns successfully.
  */
-class RoomLedgerSnapshotCommitter(private val database: VirtualLedgerDatabase) : LedgerSnapshotCommitter {
+enum class LedgerCommitBoundary {
+    BEFORE_TRANSACTION,
+    AFTER_INPUT_JOURNAL_WRITE,
+    AFTER_FINANCIAL_JOURNAL_WRITE,
+    AFTER_CHECKPOINT_WRITE,
+    AFTER_TRANSACTION_COMMIT,
+}
+
+class RoomLedgerSnapshotCommitter private constructor(
+    private val database: VirtualLedgerDatabase,
+    private val faultInjector: ((LedgerCommitBoundary) -> Unit)?,
+) : LedgerSnapshotCommitter {
+    constructor(database: VirtualLedgerDatabase) : this(database, null)
+
+    companion object {
+        /** Fault hook is used only by persistence instrumentation; production construction has none. */
+        fun withFaultInjector(
+            database: VirtualLedgerDatabase,
+            injector: (LedgerCommitBoundary) -> Unit,
+        ) = RoomLedgerSnapshotCommitter(database, injector)
+    }
+
     private val dao = database.ledgerDao()
     private val entryJson = Json { encodeDefaults = true; explicitNulls = true; classDiscriminator = "recordType" }
-    private val inputJson = Json { encodeDefaults = true; explicitNulls = true; classDiscriminator = "eventType" }
+    private val inputJson = Json { encodeDefaults = true; explicitNulls = true; classDiscriminator = "recordType" }
 
     override fun commit(expectedRevision: Long?, snapshot: LedgerSnapshot): LedgerCommitOutcome {
         if (snapshot.accountId.isBlank()) return LedgerCommitOutcome.NotCommitted("account ID is blank")
@@ -136,13 +164,21 @@ class RoomLedgerSnapshotCommitter(private val database: VirtualLedgerDatabase) :
         if (snapshot.commitRevision != nextRevision) {
             return LedgerCommitOutcome.NotCommitted("snapshot revision ${snapshot.commitRevision} does not match expected next revision $nextRevision")
         }
+        if (snapshot.inputJournal.lastOrNull()?.sequence != snapshot.commitRevision) {
+            return LedgerCommitOutcome.NotCommitted("input sequence and commit revision do not agree")
+        }
+        if (snapshot.accountConfiguration.accountId != snapshot.accountId ||
+            snapshot.accountConfiguration.initialCashJpy.compareTo(snapshot.initialCashJpy) != 0
+        ) return LedgerCommitOutcome.CorruptAccount("account configuration disagrees with checkpoint identity or initial balance")
         if (expectedRevision == null &&
             (snapshot.entries.isNotEmpty() || snapshot.orders.isNotEmpty() || snapshot.lots.isNotEmpty() ||
                 snapshot.cashBalanceJpy.compareTo(snapshot.initialCashJpy) != 0 || snapshot.halted ||
                 snapshot.lastEventCursor != null || snapshot.lastEventAt != null || snapshot.latestVirtualTime != null ||
                 snapshot.processedMarketEvents.isNotEmpty() || snapshot.processedEventFingerprints.isNotEmpty() ||
                 snapshot.commandFingerprints.isNotEmpty() || snapshot.commandResults.isNotEmpty() ||
-                snapshot.seenSessionIds.isNotEmpty() || snapshot.nextAcceptanceOrdinal != 1L || snapshot.nextExecutionGeneration != 1L)
+                snapshot.seenSessionIds.isNotEmpty() || snapshot.nextAcceptanceOrdinal != 1L || snapshot.nextExecutionGeneration != 1L ||
+                snapshot.inputJournal.size != 1 ||
+                snapshot.inputJournal.singleOrNull()?.let { it.payload != LedgerInputPayload.AccountCreated(snapshot.accountConfiguration) || it.result != LedgerInputResult.AccountCreated } != false)
         ) return LedgerCommitOutcome.NotCommitted("account creation must contain only initial state")
 
         val snapshotJson = try {
@@ -151,6 +187,7 @@ class RoomLedgerSnapshotCommitter(private val database: VirtualLedgerDatabase) :
             return LedgerCommitOutcome.NotCommitted("snapshot serialization failed: ${failure.message}")
         }
         return try {
+            faultInjector?.invoke(LedgerCommitBoundary.BEFORE_TRANSACTION)
             database.runInTransaction {
                 val old = dao.checkpoint(snapshot.accountId)
                 if (expectedRevision == null) {
@@ -165,9 +202,14 @@ class RoomLedgerSnapshotCommitter(private val database: VirtualLedgerDatabase) :
                             policyVersion = LEDGER_POLICY_VERSION,
                             revision = 1,
                             lastSequence = 0,
+                            lastInputSequence = 1,
                             snapshotJson = snapshotJson,
                         ),
                     )
+                    dao.insertInputs(listOf(inputEntity(snapshot.accountId, snapshot.inputJournal.single())))
+                    faultInjector?.invoke(LedgerCommitBoundary.AFTER_INPUT_JOURNAL_WRITE)
+                    faultInjector?.invoke(LedgerCommitBoundary.AFTER_FINANCIAL_JOURNAL_WRITE)
+                    faultInjector?.invoke(LedgerCommitBoundary.AFTER_CHECKPOINT_WRITE)
                 } else {
                     if (old == null) throw RevisionConflict("account does not exist", actual = null)
                     if (old.schemaVersion != LEDGER_SCHEMA_VERSION || old.policyVersion != LEDGER_POLICY_VERSION) {
@@ -176,10 +218,44 @@ class RoomLedgerSnapshotCommitter(private val database: VirtualLedgerDatabase) :
                     if (old.revision != expectedRevision) throw RevisionConflict("stale account writer", actual = old.revision)
                     val oldSnapshot = LedgerSnapshotCodec.decode(old.snapshotJson)
                     require(oldSnapshot.commitRevision == old.revision) { "checkpoint revision differs from stored snapshot" }
+                    require(snapshot.accountConfiguration == oldSnapshot.accountConfiguration) {
+                        "immutable account configuration cannot be changed by an update"
+                    }
                     val oldEntries = oldSnapshot.entries
                     require(snapshot.entries.size >= oldEntries.size) { "ledger journal cannot shrink" }
                     require(snapshot.entries.take(oldEntries.size) == oldEntries) { "ledger journal prefix changed" }
                     require(old.lastSequence == oldEntries.size.toLong()) { "checkpoint sequence does not match its journal prefix" }
+                    val oldInputs = oldSnapshot.inputJournal
+                    require(old.lastInputSequence == oldInputs.lastOrNull()?.sequence) { "checkpoint input sequence differs from its journal prefix" }
+                    require(snapshot.inputJournal.size > oldInputs.size) { "committed update must append an input record" }
+                    require(snapshot.inputJournal.take(oldInputs.size) == oldInputs) { "unified input journal prefix changed" }
+
+                    val persistedEntries = dao.journal(snapshot.accountId)
+                    try {
+                        if (persistedEntries.size != oldEntries.size || persistedEntries.withIndex().any { (index, row) ->
+                                row.sequence != index + 1L || row.schemaVersion != LEDGER_SCHEMA_VERSION || row.policyVersion != LEDGER_POLICY_VERSION ||
+                                    entryJson.decodeFromString(LedgerEntry.serializer(), row.payloadJson) != oldEntries[index] ||
+                                    row.eventId != oldEntries[index].eventId
+                            }
+                        ) throw CorruptAccountState("existing financial journal rows disagree with the saved checkpoint")
+                    } catch (failure: CorruptAccountState) {
+                        throw failure
+                    } catch (failure: Exception) {
+                        throw CorruptAccountState("existing financial journal rows cannot be decoded: ${failure.message}")
+                    }
+                    val persistedInputs = dao.inputs(snapshot.accountId)
+                    try {
+                        if (persistedInputs.size != oldInputs.size || persistedInputs.withIndex().any { (index, row) ->
+                                row.sequence != index + 1L || row.schemaVersion != LEDGER_SCHEMA_VERSION || row.policyVersion != LEDGER_POLICY_VERSION ||
+                                    row.inputId != oldInputs[index].inputId || row.inputKind != oldInputs[index].payload.stableType() ||
+                                    inputJson.decodeFromString(LedgerInputRecord.serializer(), row.payloadJson) != oldInputs[index]
+                            }
+                        ) throw CorruptAccountState("existing unified input journal rows disagree with the saved checkpoint")
+                    } catch (failure: CorruptAccountState) {
+                        throw failure
+                    } catch (failure: Exception) {
+                        throw CorruptAccountState("existing unified input journal rows cannot be decoded: ${failure.message}")
+                    }
 
                     val suffix = snapshot.entries.drop(oldEntries.size).mapIndexed { index, entry ->
                         LedgerJournalEntity(
@@ -191,39 +267,40 @@ class RoomLedgerSnapshotCommitter(private val database: VirtualLedgerDatabase) :
                             payloadJson = entryJson.encodeToString(LedgerEntry.serializer(), entry),
                         )
                     }
-                    val oldEvents = oldSnapshot.processedMarketEvents
-                    val orderedEvents = snapshot.processedMarketEvents.entries.toList()
-                    val oldOrderedEvents = oldEvents.entries.toList()
-                    require(orderedEvents.size >= oldOrderedEvents.size) { "synthetic input journal cannot shrink" }
-                    require(orderedEvents.take(oldOrderedEvents.size) == oldOrderedEvents) { "synthetic input journal prefix changed" }
-                    val inputSuffix = orderedEvents.drop(oldOrderedEvents.size).mapIndexed { index, (eventId, event) ->
-                        SyntheticInputEntity(
-                            accountId = snapshot.accountId,
-                            sequence = oldOrderedEvents.size.toLong() + index + 1,
-                            eventId = eventId,
-                            schemaVersion = LEDGER_SCHEMA_VERSION,
-                            policyVersion = LEDGER_POLICY_VERSION,
-                            payloadJson = inputJson.encodeToString(MarketDataEvent.serializer(), event),
-                        )
-                    }
+                    val inputSuffix = snapshot.inputJournal.drop(oldInputs.size).map { inputEntity(snapshot.accountId, it) }
                     if (suffix.isNotEmpty()) dao.insertJournal(suffix)
                     if (inputSuffix.isNotEmpty()) dao.insertInputs(inputSuffix)
+                    faultInjector?.invoke(LedgerCommitBoundary.AFTER_INPUT_JOURNAL_WRITE)
+                    faultInjector?.invoke(LedgerCommitBoundary.AFTER_FINANCIAL_JOURNAL_WRITE)
                     val updates = dao.updateCheckpointIfRevision(
                         accountId = snapshot.accountId,
                         expectedRevision = expectedRevision,
                         newRevision = nextRevision,
                         policyVersion = LEDGER_POLICY_VERSION,
                         lastSequence = snapshot.entries.size.toLong(),
+                        lastInputSequence = snapshot.inputJournal.last().sequence,
                         snapshotJson = snapshotJson,
                     )
                     if (updates != 1) throw RevisionConflict("revision compare-and-swap failed", actual = dao.checkpoint(snapshot.accountId)?.revision)
+                    faultInjector?.invoke(LedgerCommitBoundary.AFTER_CHECKPOINT_WRITE)
                 }
             }
+            faultInjector?.invoke(LedgerCommitBoundary.AFTER_TRANSACTION_COMMIT)
             LedgerCommitOutcome.Committed(nextRevision)
         } catch (failure: Exception) {
             resolveCommitOutcome(expectedRevision, nextRevision, snapshot, failure)
         }
     }
+
+    private fun inputEntity(accountId: String, input: LedgerInputRecord) = LedgerInputEntity(
+        accountId = accountId,
+        sequence = input.sequence,
+        inputId = input.inputId,
+        inputKind = input.payload.stableType(),
+        schemaVersion = LEDGER_SCHEMA_VERSION,
+        policyVersion = input.policyVersion,
+        payloadJson = inputJson.encodeToString(LedgerInputRecord.serializer(), input),
+    )
 
     private fun resolveCommitOutcome(
         expectedRevision: Long?,
@@ -275,6 +352,12 @@ class RoomLedgerSnapshotCommitter(private val database: VirtualLedgerDatabase) :
             val snapshot = LedgerSnapshotCodec.decode(checkpoint.snapshotJson)
             require(snapshot.accountId == accountId)
             require(snapshot.commitRevision == checkpoint.revision) { "checkpoint and snapshot revisions disagree" }
+            require(snapshot.inputJournal.lastOrNull()?.sequence == snapshot.commitRevision) { "input sequence and commit revision disagree" }
+            require(snapshot.accountConfiguration.accountId == snapshot.accountId)
+            require(snapshot.accountConfiguration.initialCashJpy.compareTo(snapshot.initialCashJpy) == 0)
+            require(snapshot.inputJournal.firstOrNull()?.payload == LedgerInputPayload.AccountCreated(snapshot.accountConfiguration)) {
+                "account-created input does not match immutable account configuration"
+            }
             val rows = dao.journal(accountId)
             require(checkpoint.lastSequence == snapshot.entries.size.toLong())
             require(rows.size.toLong() == checkpoint.lastSequence) { "journal sequence is incomplete" }
@@ -287,15 +370,27 @@ class RoomLedgerSnapshotCommitter(private val database: VirtualLedgerDatabase) :
             }
             require(entries == snapshot.entries) { "checkpoint snapshot disagrees with append-only journal" }
             val inputRows = dao.inputs(accountId)
-            val eventRows = snapshot.processedMarketEvents.entries.toList()
-            require(inputRows.size == eventRows.size) { "synthetic input journal is incomplete" }
+            require(checkpoint.lastInputSequence == snapshot.inputJournal.size.toLong())
+            require(inputRows.size == snapshot.inputJournal.size) { "unified input journal is incomplete" }
+            require(snapshot.inputJournal.map { it.inputId }.distinct().size == snapshot.inputJournal.size) { "unified input IDs are duplicated" }
             inputRows.forEachIndexed { index, row ->
                 require(row.sequence == index + 1L)
                 require(row.schemaVersion == LEDGER_SCHEMA_VERSION && row.policyVersion == LEDGER_POLICY_VERSION)
-                val (expectedId, expectedEvent) = eventRows[index]
-                require(row.eventId == expectedId)
-                require(inputJson.decodeFromString(MarketDataEvent.serializer(), row.payloadJson) == expectedEvent)
+                val expected = snapshot.inputJournal[index]
+                require(expected.sequence == index + 1L)
+                require(expected.commitState == LedgerInputCommitState.COMMITTED)
+                require(row.inputId == expected.inputId)
+                require(row.inputKind == expected.payload.stableType())
+                val decoded = inputJson.decodeFromString(LedgerInputRecord.serializer(), row.payloadJson)
+                require(decoded == expected) { "input journal row disagrees with checkpoint input sequence ${index + 1}" }
             }
+            val eventProjection = snapshot.inputJournal.mapNotNull { record ->
+                val payload = record.payload as? LedgerInputPayload.SyntheticMarketEvent ?: return@mapNotNull null
+                if (record.result !is LedgerInputResult.MarketEventApplied) return@mapNotNull null
+                record.inputId to payload.event
+            }.toMap(LinkedHashMap())
+            require(eventProjection == snapshot.processedMarketEvents) { "market-event projection disagrees with unified input journal" }
+            require(snapshot.processedEventFingerprints.keys == eventProjection.keys) { "event fingerprint index disagrees with unified input journal" }
             snapshot
         })
         if (loaded == null) LedgerAccountLoadResult.NotFound else LedgerAccountLoadResult.Loaded(loaded)
@@ -314,6 +409,13 @@ class RoomLedgerSnapshotCommitter(private val database: VirtualLedgerDatabase) :
     }
 
     /** Load, row-check and independently audit before exposing a restored ledger instance. */
+    fun restoreLedger(
+        accountId: String,
+    ): VirtualLedger? {
+        val snapshot = load(accountId) ?: return null
+        return VirtualLedger.restore(snapshot, this)
+    }
+
     fun restoreLedger(
         accountId: String,
         instrument: VirtualInstrument,

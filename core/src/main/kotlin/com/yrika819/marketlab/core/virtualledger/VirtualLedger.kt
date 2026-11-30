@@ -5,6 +5,8 @@ import java.math.BigDecimal
 import java.math.RoundingMode
 import java.time.Instant
 
+private fun accountCreatedInputId(accountId: String) = "account-created:${accountId.length}#$accountId"
+
 private fun OrderStatus.isPendingForRecovery() = this in setOf(
     OrderStatus.ACCEPTED,
     OrderStatus.WORKING,
@@ -50,6 +52,7 @@ class VirtualLedger(
         val nextExecutionGeneration: Long = 1,
         val commandFingerprints: Map<String, String> = emptyMap(),
         val commandResults: Map<String, LedgerResult> = emptyMap(),
+        val inputJournal: List<LedgerInputRecord> = emptyList(),
         val latestVirtualTime: Instant? = null,
         val latestEvaluatedAt: Instant? = null,
         val latestEvaluatedElapsedNanos: Long? = null,
@@ -59,8 +62,9 @@ class VirtualLedger(
 
     private val quoteSequenceGuard = QuoteSequenceGuard()
     private val policyVersion = "virtual-ledger-v1"
-    private val roundingRuleVersion = "JPY-HALF_UP-SETTLEMENT-EVENT-v1"
+    private val roundingRuleVersion = LEDGER_FINANCIAL_RULE_VERSION
     private val initialCash: BigDecimal
+    private val accountConfiguration: LedgerAccountConfiguration
     private var state: State
     private var lastPersistenceFailure: LedgerCommitOutcome? = null
 
@@ -69,7 +73,22 @@ class VirtualLedger(
         require(initialCashJpy.signum() >= 0)
         require(initialCashJpy.stripTrailingZeros().scale() <= 0) { "JPY balance must be a whole number" }
         initialCash = initialCashJpy.setScale(0, RoundingMode.UNNECESSARY)
-        state = State(initialCash)
+        accountConfiguration = LedgerAccountConfiguration(
+            accountId = accountId,
+            initialCashJpy = initialCash,
+            instrument = instrument,
+            freshnessPolicy = LedgerFreshnessPolicy.from(freshnessPolicy),
+            financialRuleVersion = roundingRuleVersion,
+            ledgerPolicyVersion = policyVersion,
+        )
+        val createdRecord = LedgerInputRecord(
+            sequence = 1,
+            inputId = accountCreatedInputId(accountId),
+            payload = LedgerInputPayload.AccountCreated(accountConfiguration),
+            context = LedgerInputContext(),
+            result = LedgerInputResult.AccountCreated,
+        )
+        state = State(initialCash, inputJournal = listOf(createdRecord))
         snapshotCommitter?.let { committer ->
             val initial = snapshotOf(state.copy(commitRevision = 1))
             val outcome = try {
@@ -115,7 +134,12 @@ class VirtualLedger(
         val priorFingerprint = state.marketEventFingerprints[sourceEventId]
         if (priorFingerprint != null) {
             if (priorFingerprint == fingerprint) return MarketEventResult.Ignored("duplicate market event replay")
-            haltForConflict(sourceEventId, "market event key was replayed with different contents")
+            haltForConflict(
+                sourceEventId,
+                "market event key was replayed with different contents",
+                LedgerInputPayload.SyntheticMarketEvent(event),
+                LedgerInputContext(evaluatedAt, evaluatedElapsedNanos, virtualAt, sessionId, oldFeed.executionGeneration.takeIf { it > 0 }, currentEventCursor()),
+            )
             return MarketEventResult.IntegrityFailure("market event key was replayed with different contents")
         }
         if (state.latestEvaluatedAt?.let { evaluatedAt < it } == true ||
@@ -384,6 +408,12 @@ class VirtualLedger(
                             commitState(state.copy(
                                 entries = state.entries + violation,
                                 halted = true,
+                            ), LedgerInputRecord(
+                                sequence = state.inputJournal.last().sequence + 1,
+                                inputId = sourceEventId,
+                                payload = LedgerInputPayload.SyntheticMarketEvent(event),
+                                context = LedgerInputContext(evaluatedAt, evaluatedElapsedNanos, virtualAt, sessionId, eventCursor.executionGeneration, eventCursor),
+                                result = LedgerInputResult.IntegrityHalted(failure.message ?: "ledger invariant failed"),
                             ))
                             return MarketEventResult.IntegrityFailure(failure.message ?: "ledger invariant failed")
                         }
@@ -414,7 +444,13 @@ class VirtualLedger(
             latestEvaluatedAt = evaluatedAt,
             latestEvaluatedElapsedNanos = evaluatedElapsedNanos,
         )
-        if (!commitState(nextState)) return MarketEventResult.IntegrityFailure(commitFailureMessage())
+        if (!commitState(nextState, LedgerInputRecord(
+                sequence = state.inputJournal.last().sequence + 1,
+                inputId = sourceEventId,
+                payload = LedgerInputPayload.SyntheticMarketEvent(event),
+                context = LedgerInputContext(evaluatedAt, evaluatedElapsedNanos, virtualAt, sessionId, eventCursor.executionGeneration, eventCursor),
+                result = LedgerInputResult.MarketEventApplied(sourceEventId, filledIds.toList()),
+            ))) return MarketEventResult.IntegrityFailure(commitFailureMessage())
         return MarketEventResult.Applied(sourceEventId, filledIds)
     }
 
@@ -434,7 +470,13 @@ class VirtualLedger(
                 }
                 return LedgerResult.Rejected("order ID replay belongs to a different session or virtual-time context", order.orderId)
             }
-            haltForConflict("order:${order.orderId}", "same order ID was reused with different contents")
+            val cursor = currentEventCursor()
+            haltForConflict(
+                "order:${order.orderId}",
+                "same order ID was reused with different contents",
+                LedgerInputPayload.OrderSubmitted(order),
+                LedgerInputContext(acceptedAt, acceptedElapsedNanos, virtualAt, cursor?.sessionId, cursor?.executionGeneration, cursor),
+            )
             return LedgerResult.IntegrityFailure("same order ID was reused with different contents")
         }
         if (order.pair != instrument.pair) return LedgerResult.Rejected("order pair does not match instrument", order.orderId)
@@ -522,7 +564,13 @@ class VirtualLedger(
             latestEvaluatedAt = acceptedAt,
             latestEvaluatedElapsedNanos = acceptedElapsedNanos,
         )
-        if (!commitState(nextState)) return LedgerResult.IntegrityFailure(commitFailureMessage())
+        if (!commitState(nextState, LedgerInputRecord(
+                sequence = state.inputJournal.last().sequence + 1,
+                inputId = "order-submit:${stable(order.orderId)}",
+                payload = LedgerInputPayload.OrderSubmitted(order),
+                context = LedgerInputContext(acceptedAt, acceptedElapsedNanos, virtualAt, sessionId, ledgerCursor.executionGeneration, ledgerCursor),
+                result = LedgerInputResult.CommandCommitted(LedgerResult.Accepted(accepted)),
+            ))) return LedgerResult.IntegrityFailure(commitFailureMessage())
         return LedgerResult.Accepted(accepted)
     }
 
@@ -531,13 +579,17 @@ class VirtualLedger(
      * source event, so whichever synchronized command/event runs first determines the race.
      */
     @Synchronized
-    fun cancelOrder(orderId: String, commandId: String, virtualAt: Instant, eventCursor: LedgerEventCursor): LedgerResult {
+    fun cancelOrder(orderId: String, commandId: String, virtualAt: Instant, eventCursor: LedgerEventCursor, recoveryId: String? = null): LedgerResult {
         if (state.halted) return LedgerResult.IntegrityFailure("ledger is halted")
         if (commandId.isBlank() || orderId.isBlank()) return LedgerResult.Rejected("invalid cancellation command")
         val fingerprint = "cancel|${stable(orderId)}|$virtualAt|${eventCursor.fingerprint()}"
         state.commandFingerprints[commandId]?.let { prior ->
             if (prior != fingerprint) {
-                haltForConflict("command:$commandId", "command ID was reused with different contents")
+                haltForConflict(
+                    "command:$commandId", "command ID was reused with different contents",
+                    LedgerInputPayload.OrderCancellationRequested(orderId, commandId),
+                    LedgerInputContext(virtualAt = virtualAt, sessionId = eventCursor.sessionId, executionGeneration = eventCursor.executionGeneration, eventCursor = eventCursor),
+                )
                 return LedgerResult.IntegrityFailure("command ID was reused with different contents")
             }
             return state.commandResults.getValue(commandId).asIdempotentReplay()
@@ -558,14 +610,14 @@ class VirtualLedger(
             entries = entries + LedgerEntry.OrderCancelled(
                 eventId = "order:cancel:${stable(orderId)}:${stable(commandId)}",
                 orderId = orderId,
-                reason = "cancelled by virtual command",
+                reason = if (recoveryId == null) "cancelled by virtual command" else "cancelled during process recovery",
                 sourceEventId = null,
                 commandId = commandId,
                 virtualAt = virtualAt,
             cursor = eventCursor,
                 balanceBefore = state.cash,
                 balanceAfter = state.cash,
-            ) + transitionEntry(target, OrderStatus.CANCELLED, "cancelled by virtual command", null, commandId, virtualAt, cursor = eventCursor)
+            ) + transitionEntry(target, OrderStatus.CANCELLED, if (recoveryId == null) "cancelled by virtual command" else "cancelled during process recovery", null, commandId, virtualAt, cursor = eventCursor)
             orders = orders + (orderId to target.copy(status = OrderStatus.CANCELLED))
             result = LedgerResult.Cancelled(orderId)
         }
@@ -576,7 +628,17 @@ class VirtualLedger(
             commandResults = state.commandResults + (commandId to result),
             latestVirtualTime = virtualAt,
         )
-        if (!commitState(nextState)) return LedgerResult.IntegrityFailure(commitFailureMessage())
+        if (!commitState(nextState, LedgerInputRecord(
+                sequence = state.inputJournal.last().sequence + 1,
+                inputId = "cancel:${stable(commandId)}",
+                payload = if (recoveryId == null) {
+                    LedgerInputPayload.OrderCancellationRequested(orderId, commandId)
+                } else {
+                    LedgerInputPayload.RecoveryCancellation(recoveryId, orderId, commandId)
+                },
+                context = LedgerInputContext(virtualAt = virtualAt, sessionId = eventCursor.sessionId, executionGeneration = eventCursor.executionGeneration, eventCursor = eventCursor),
+                result = LedgerInputResult.CommandCommitted(result),
+            ))) return LedgerResult.IntegrityFailure(commitFailureMessage())
         return result
     }
 
@@ -588,7 +650,11 @@ class VirtualLedger(
         val fingerprint = "advance-time|$virtualAt|${eventCursor.fingerprint()}"
         state.commandFingerprints[commandId]?.let { prior ->
             if (prior != fingerprint) {
-                haltForConflict("command:$commandId", "command ID was reused with different contents")
+                haltForConflict(
+                    "command:$commandId", "command ID was reused with different contents",
+                    LedgerInputPayload.VirtualTimeAdvanced(commandId),
+                    LedgerInputContext(virtualAt = virtualAt, sessionId = eventCursor.sessionId, executionGeneration = eventCursor.executionGeneration, eventCursor = eventCursor),
+                )
                 return LedgerResult.IntegrityFailure("command ID was reused with different contents")
             }
             return state.commandResults.getValue(commandId).asIdempotentReplay()
@@ -615,7 +681,13 @@ class VirtualLedger(
             commandResults = state.commandResults + (commandId to result),
             latestVirtualTime = virtualAt,
         )
-        if (!commitState(nextState)) return LedgerResult.IntegrityFailure(commitFailureMessage())
+        if (!commitState(nextState, LedgerInputRecord(
+                sequence = state.inputJournal.last().sequence + 1,
+                inputId = "virtual-time:${stable(commandId)}",
+                payload = LedgerInputPayload.VirtualTimeAdvanced(commandId),
+                context = LedgerInputContext(virtualAt = virtualAt, sessionId = eventCursor.sessionId, executionGeneration = eventCursor.executionGeneration, eventCursor = eventCursor),
+                result = LedgerInputResult.CommandCommitted(result),
+            ))) return LedgerResult.IntegrityFailure(commitFailureMessage())
         return result
     }
 
@@ -625,6 +697,7 @@ class VirtualLedger(
     private fun snapshotOf(candidate: State): LedgerSnapshot = LedgerSnapshot(
         accountId = accountId,
         initialCashJpy = initialCash,
+        accountConfiguration = accountConfiguration,
         cashBalanceJpy = candidate.cash,
         lots = candidate.lots.toList(),
         orders = candidate.orders.values.toList(),
@@ -640,6 +713,7 @@ class VirtualLedger(
         processedMarketEvents = candidate.processedMarketEvents,
         commandFingerprints = candidate.commandFingerprints,
         commandResults = candidate.commandResults,
+        inputJournal = candidate.inputJournal,
         commitRevision = candidate.commitRevision,
     )
 
@@ -655,7 +729,7 @@ class VirtualLedger(
         return LedgerEventCursor(source, instrument.pair, sessionId, ordinal, feed.executionGeneration)
     }
 
-    private fun commitState(candidate: State): Boolean {
+    private fun commitState(candidate: State, input: LedgerInputRecord): Boolean {
         val expectedRevision = state.commitRevision
         val nextRevision = try {
             Math.addExact(expectedRevision, 1L)
@@ -664,18 +738,25 @@ class VirtualLedger(
             state = state.copy(halted = true)
             return false
         }
+        val expectedInputSequence = (state.inputJournal.lastOrNull()?.sequence ?: 0L) + 1L
+        if (input.sequence != expectedInputSequence) {
+            lastPersistenceFailure = LedgerCommitOutcome.NotCommitted("input sequence ${input.sequence} does not match expected $expectedInputSequence")
+            state = state.copy(halted = true)
+            return false
+        }
+        val withInput = candidate.copy(inputJournal = state.inputJournal + input)
         if (snapshotCommitter == null) {
-            state = candidate.copy(commitRevision = nextRevision)
+            state = withInput.copy(commitRevision = nextRevision)
             return true
         }
         val outcome = try {
-            snapshotCommitter?.commit(expectedRevision, snapshotOf(candidate.copy(commitRevision = nextRevision)))
+            snapshotCommitter?.commit(expectedRevision, snapshotOf(withInput.copy(commitRevision = nextRevision)))
                 ?: LedgerCommitOutcome.OutcomeUnknown("snapshot committer disappeared")
         } catch (failure: Exception) {
             LedgerCommitOutcome.OutcomeUnknown(failure.message ?: failure::class.java.simpleName)
         }
         if (outcome is LedgerCommitOutcome.Committed && outcome.revision == nextRevision) {
-            state = candidate.copy(commitRevision = outcome.revision)
+            state = withInput.copy(commitRevision = outcome.revision)
             lastPersistenceFailure = null
             return true
         }
@@ -693,6 +774,88 @@ class VirtualLedger(
     @Synchronized
     fun persistenceCommitFailure(): LedgerCommitOutcome? = lastPersistenceFailure
 
+    private fun applyRecoveryStarted(recoveryId: String, context: LedgerInputContext) {
+        require(recoveryId.isNotBlank())
+        require(context.eventCursor == currentEventCursor()) { "recovery input cursor does not match replayed cursor" }
+        val oldFeed = state.feed
+        val nextFeed = oldFeed.copy(
+            connection = ConnectionState.STOPPED,
+            marketStatus = MarketStatus.UNKNOWN,
+            gapActive = true,
+            reportedUnavailable = true,
+            latestQuote = null,
+            lastEventElapsedNanos = null,
+        )
+        val generationAfterRestart = if (oldFeed.executionGeneration > 0) oldFeed.executionGeneration + 1 else state.nextExecutionGeneration
+        val nextState = state.copy(
+            feed = nextFeed,
+            seenSessionIds = state.seenSessionIds + listOfNotNull(oldFeed.sessionId),
+            nextExecutionGeneration = maxOf(state.nextExecutionGeneration, generationAfterRestart),
+            latestEvaluatedElapsedNanos = null,
+        )
+        commitState(nextState, LedgerInputRecord(
+            sequence = state.inputJournal.last().sequence + 1,
+            inputId = "recovery-start:${stable(recoveryId)}",
+            payload = LedgerInputPayload.RecoveryStarted(recoveryId),
+            context = context,
+            result = LedgerInputResult.RecoveryTransitionCommitted(recoveryId),
+        ))
+    }
+
+    private fun applyRecoveryCompleted(recoveryId: String, context: LedgerInputContext) {
+        require(recoveryId.isNotBlank())
+        require(state.orders.values.none { it.status.isPendingForRecovery() }) {
+            "recovery cannot complete while old-session orders remain pending"
+        }
+        commitState(state, LedgerInputRecord(
+            sequence = state.inputJournal.last().sequence + 1,
+            inputId = "recovery-complete:${stable(recoveryId)}",
+            payload = LedgerInputPayload.RecoveryCompleted(recoveryId),
+            context = context,
+            result = LedgerInputResult.RecoveryTransitionCommitted(recoveryId),
+        ))
+    }
+
+    private fun activeRecoveryId(inputs: List<LedgerInputRecord>): String? {
+        var active: String? = null
+        for (input in inputs) {
+            when (val payload = input.payload) {
+                is LedgerInputPayload.RecoveryStarted -> active = payload.recoveryId
+                is LedgerInputPayload.RecoveryCompleted -> if (active == payload.recoveryId) active = null
+                else -> Unit
+            }
+        }
+        return active
+    }
+
+    private fun beginOrResumeRecovery(): String {
+        val active = activeRecoveryId(state.inputJournal)
+        if (active != null) return active
+        val cursor = currentEventCursor()
+        val recoveryId = "recovery:${stable(accountId)}:${state.inputJournal.last().sequence + 1}"
+        val context = LedgerInputContext(
+            virtualAt = state.latestVirtualTime,
+            sessionId = cursor?.sessionId,
+            executionGeneration = cursor?.executionGeneration,
+            eventCursor = cursor,
+        )
+        applyRecoveryStarted(recoveryId, context)
+        return recoveryId
+    }
+
+    private fun finishRecovery(recoveryId: String) {
+        val cursor = currentEventCursor()
+        applyRecoveryCompleted(
+            recoveryId,
+            LedgerInputContext(
+                virtualAt = state.latestVirtualTime,
+                sessionId = cursor?.sessionId,
+                executionGeneration = cursor?.executionGeneration,
+                eventCursor = cursor,
+            ),
+        )
+    }
+
     private fun commitFailureMessage(): String = when (val failure = lastPersistenceFailure) {
         is LedgerCommitOutcome.NotCommitted -> "durable commit did not commit: ${failure.reason}; ledger halted"
         is LedgerCommitOutcome.Conflict -> "durable commit revision conflict: expected ${failure.expectedRevision}, actual ${failure.actualRevision}; ledger halted"
@@ -703,105 +866,210 @@ class VirtualLedger(
 
     /** Restore only a journal-audited checkpoint. The feed is always stopped and has no mark. */
     companion object {
+        /** Replays every committed input from AccountCreated; stored projections are comparison targets only. */
+        fun replay(snapshot: LedgerSnapshot): LedgerReplayResult = try {
+            val rebuilt = replayToLedger(snapshot).snapshot()
+            val audit = LedgerAuditor.reconstruct(
+                rebuilt.initialCashJpy,
+                rebuilt.entries,
+                rebuilt.cashBalanceJpy,
+                rebuilt.lots,
+                rebuilt.orders.associateBy { it.order.orderId },
+            )
+            val errors = buildList {
+                if (!audit.valid) addAll(audit.errors.map { "independent ledger audit: $it" })
+                if (rebuilt != snapshot) add("deterministic input replay does not match the persisted checkpoint")
+            }
+            LedgerReplayResult(errors.isEmpty(), errors, rebuilt, audit)
+        } catch (failure: Exception) {
+            LedgerReplayResult(false, listOf(failure.message ?: failure::class.java.simpleName), null, null)
+        }
+
+        private fun replayToLedger(snapshot: LedgerSnapshot): VirtualLedger {
+            val configuration = snapshot.accountConfiguration
+            require(configuration.accountId == snapshot.accountId)
+            require(configuration.initialCashJpy.compareTo(snapshot.initialCashJpy) == 0)
+            require(configuration.financialRuleVersion == LEDGER_FINANCIAL_RULE_VERSION)
+            require(configuration.ledgerPolicyVersion == LEDGER_POLICY_VERSION)
+            require(configuration.inputLogVersion == LEDGER_INPUT_LOG_VERSION)
+            require(snapshot.inputJournal.isNotEmpty()) { "account has no committed input journal" }
+            require(snapshot.inputJournal.first().payload == LedgerInputPayload.AccountCreated(configuration)) {
+                "input journal does not start with the immutable account-created record"
+            }
+            require(snapshot.inputJournal.first().inputId == accountCreatedInputId(snapshot.accountId))
+            require(snapshot.inputJournal.map { it.inputId }.distinct().size == snapshot.inputJournal.size) {
+                "input journal contains duplicate input IDs"
+            }
+            snapshot.inputJournal.forEachIndexed { index, record ->
+                require(record.sequence == index + 1L) { "input sequence gap or reordering at ${index + 1}" }
+                require(record.commitState == LedgerInputCommitState.COMMITTED) { "input sequence contains an uncommitted record" }
+                require(record.policyVersion == configuration.ledgerPolicyVersion)
+                require(record.logFormatVersion == configuration.inputLogVersion)
+            }
+            val baseRevision = snapshot.commitRevision - (snapshot.inputJournal.last().sequence - 1L)
+            require(baseRevision in 0L..1L) { "commit revision count does not match committed input count" }
+
+            val ledger = VirtualLedger(
+                accountId = configuration.accountId,
+                instrument = configuration.instrument,
+                initialCashJpy = configuration.initialCashJpy,
+                freshnessPolicy = configuration.freshnessPolicy.toFreshnessPolicy(),
+            )
+            require(ledger.state.inputJournal.single() == snapshot.inputJournal.first()) {
+                "account-created input is not canonical"
+            }
+            ledger.state = ledger.state.copy(commitRevision = baseRevision)
+
+            for (expected in snapshot.inputJournal.drop(1)) {
+                val before = ledger.state.inputJournal.size
+                when (val payload = expected.payload) {
+                    is LedgerInputPayload.AccountCreated -> error("account-created record is only valid as input sequence 1")
+                    is LedgerInputPayload.SyntheticMarketEvent -> {
+                        val context = expected.context
+                        val evaluatedAt = requireNotNull(context.evaluatedAt) { "market input lacks evaluation time" }
+                        val elapsed = requireNotNull(context.evaluatedElapsedNanos) { "market input lacks monotonic evaluation time" }
+                        val virtualAt = requireNotNull(context.virtualAt) { "market input lacks virtual time" }
+                        val actualResult = ledger.onMarketEvent(payload.event, evaluatedAt, elapsed, virtualAt)
+                        val expectedResult = when (actualResult) {
+                            is MarketEventResult.Applied -> LedgerInputResult.MarketEventApplied(actualResult.eventId, actualResult.filledOrderIds)
+                            is MarketEventResult.IntegrityFailure -> LedgerInputResult.IntegrityHalted(actualResult.reason)
+                            else -> error("committed market input replay returned $actualResult")
+                        }
+                        require(expectedResult == expected.result) { "market input result changed at sequence ${expected.sequence}" }
+                    }
+                    is LedgerInputPayload.OrderSubmitted -> {
+                        val context = expected.context
+                        val actual = ledger.acceptOrder(
+                            payload.order,
+                            requireNotNull(context.evaluatedAt) { "order input lacks evaluation time" },
+                            requireNotNull(context.evaluatedElapsedNanos) { "order input lacks monotonic time" },
+                            requireNotNull(context.virtualAt) { "order input lacks virtual time" },
+                        )
+                        require(LedgerInputResult.CommandCommitted(actual) == expected.result) {
+                            "order acceptance result changed at sequence ${expected.sequence}"
+                        }
+                    }
+                    is LedgerInputPayload.OrderCancellationRequested -> {
+                        val context = expected.context
+                        val actual = ledger.cancelOrder(
+                            payload.orderId,
+                            payload.commandId,
+                            requireNotNull(context.virtualAt) { "cancellation input lacks virtual time" },
+                            requireNotNull(context.eventCursor) { "cancellation input lacks event cursor" },
+                        )
+                        require(LedgerInputResult.CommandCommitted(actual) == expected.result) {
+                            "cancellation result changed at sequence ${expected.sequence}"
+                        }
+                    }
+                    is LedgerInputPayload.VirtualTimeAdvanced -> {
+                        val context = expected.context
+                        val actual = ledger.advanceVirtualTime(
+                            payload.commandId,
+                            requireNotNull(context.virtualAt) { "virtual-time input lacks virtual time" },
+                            requireNotNull(context.eventCursor) { "virtual-time input lacks event cursor" },
+                        )
+                        require(LedgerInputResult.CommandCommitted(actual) == expected.result) {
+                            "virtual-time result changed at sequence ${expected.sequence}"
+                        }
+                    }
+                    is LedgerInputPayload.RecoveryStarted -> {
+                        ledger.applyRecoveryStarted(payload.recoveryId, expected.context)
+                        require(LedgerInputResult.RecoveryTransitionCommitted(payload.recoveryId) == expected.result)
+                    }
+                    is LedgerInputPayload.RecoveryCancellation -> {
+                        val context = expected.context
+                        val actual = ledger.cancelOrder(
+                            payload.orderId,
+                            payload.commandId,
+                            requireNotNull(context.virtualAt),
+                            requireNotNull(context.eventCursor),
+                            recoveryId = payload.recoveryId,
+                        )
+                        require(LedgerInputResult.CommandCommitted(actual) == expected.result)
+                    }
+                    is LedgerInputPayload.RecoveryCompleted -> {
+                        ledger.applyRecoveryCompleted(payload.recoveryId, expected.context)
+                        require(LedgerInputResult.RecoveryTransitionCommitted(payload.recoveryId) == expected.result)
+                    }
+                    is LedgerInputPayload.IntegrityFailure -> {
+                        if (payload.key == "ledger-audit") {
+                            val audit = ledger.audit()
+                            require(!audit.valid && audit.errors.joinToString("; ") == payload.reason) {
+                                "integrity audit input no longer reproduces its failure"
+                            }
+                        } else {
+                            ledger.haltForConflict(payload.key, payload.reason, payload.causeInput, expected.context)
+                        }
+                        require(LedgerInputResult.IntegrityHalted(payload.reason) == expected.result)
+                    }
+                }
+                require(ledger.state.inputJournal.size == before + 1) {
+                    "input at sequence ${expected.sequence} did not produce exactly one committed state transition"
+                }
+                require(ledger.state.inputJournal.last() == expected) {
+                    "input record changed during replay at sequence ${expected.sequence}"
+                }
+            }
+            val rebuilt = ledger.snapshot()
+            require(rebuilt == snapshot) { "replayed ledger projection differs from saved checkpoint" }
+            val audit = LedgerAuditor.reconstruct(
+                rebuilt.initialCashJpy, rebuilt.entries, rebuilt.cashBalanceJpy, rebuilt.lots,
+                rebuilt.orders.associateBy { it.order.orderId },
+            )
+            require(audit.valid) { "replayed ledger fails independent audit: ${audit.errors.joinToString()}" }
+            return ledger
+        }
+
+        fun restore(
+            snapshot: LedgerSnapshot,
+            committer: LedgerSnapshotCommitter,
+        ): VirtualLedger {
+            val configuration = snapshot.accountConfiguration
+            return restore(
+                snapshot,
+                configuration.instrument,
+                configuration.freshnessPolicy.toFreshnessPolicy(),
+                committer,
+            )
+        }
+
         fun restore(
             snapshot: LedgerSnapshot,
             instrument: VirtualInstrument,
             freshnessPolicy: FreshnessPolicy = FreshnessPolicy(),
             committer: LedgerSnapshotCommitter,
         ): VirtualLedger {
-            require(snapshot.accountId.isNotBlank())
-            val ledger = VirtualLedger(
-                accountId = snapshot.accountId,
-                instrument = instrument,
-                initialCashJpy = snapshot.initialCashJpy,
-                freshnessPolicy = freshnessPolicy,
-            )
-            require(snapshot.processedEventFingerprints.keys == snapshot.processedMarketEvents.keys) {
-                "persisted market event bodies do not match the committed event identities"
+            require(snapshot.accountConfiguration.accountId == snapshot.accountId)
+            require(snapshot.accountConfiguration.instrument == instrument &&
+                snapshot.accountConfiguration.freshnessPolicy == LedgerFreshnessPolicy.from(freshnessPolicy)
+            ) {
+                "supplied account settings disagree with immutable persisted account configuration"
             }
-            snapshot.processedMarketEvents.forEach { (eventId, event) ->
-                val identity = ledger.eventIdentity(event)
-                    ?: throw IllegalArgumentException("persisted market event has no identity")
-                require(identity.source is QuoteSource.Synthetic && identity.pair == instrument.pair)
-                val expectedId = ledger.syntheticEventId(identity.source as QuoteSource.Synthetic, identity.pair, identity.sessionId, identity.ordinal)
-                val expectedFingerprint = ledger.eventFingerprint(event)
-                require(eventId == expectedId && snapshot.processedEventFingerprints[eventId] == expectedFingerprint) {
-                    "persisted synthetic market event identity or fingerprint is invalid"
-                }
-            }
-            val audited = LedgerAuditor.reconstruct(
-                snapshot.initialCashJpy,
-                snapshot.entries,
-                snapshot.cashBalanceJpy,
-                snapshot.lots,
-                snapshot.orders.associateBy { it.order.orderId },
-            )
-            require(audited.valid) { "persisted ledger failed independent audit: ${audited.errors.joinToString()}" }
-            val cursor = snapshot.lastEventCursor
-            require(snapshot.orders.none { it.status.isPendingForRecovery() } || cursor != null) {
-                "pending orders have no persisted recovery cursor"
-            }
-            val sessions = snapshot.seenSessionIds + snapshot.orders.map { it.sessionId } +
-                listOfNotNull(cursor?.sessionId)
-            val recoveredFeed = Feed(
-                source = cursor?.source,
-                sessionId = cursor?.sessionId,
-                executionGeneration = cursor?.executionGeneration ?: 0,
-                connection = ConnectionState.STOPPED,
-                marketStatus = MarketStatus.UNKNOWN,
-                gapActive = true,
-                lastEventOrdinal = cursor?.eventOrdinal,
-                latestQuote = null,
-                lastEventAt = snapshot.lastEventAt,
-                lastEventElapsedNanos = null,
-            )
-            val lastAcceptedAt = snapshot.orders.maxOfOrNull { it.acceptedAt }
-            val lastReceivedAt = snapshot.entries.mapNotNull { entry ->
-                when (entry) {
-                    is LedgerEntry.Fill -> entry.quote.receivedAt
-                    is LedgerEntry.OrderTriggered -> entry.quote.receivedAt
-                    else -> null
-                }
-            }.maxOrNull()
-            ledger.state = State(
-                cash = snapshot.cashBalanceJpy,
-                lots = audited.reconstructedLots,
-                orders = audited.reconstructedOrders.associateBy { it.order.orderId },
-                entries = snapshot.entries,
-                feed = recoveredFeed,
-                marketEventFingerprints = snapshot.processedEventFingerprints,
-                processedMarketEvents = snapshot.processedMarketEvents,
-                seenSessionIds = sessions,
-                nextAcceptanceOrdinal = maxOf(snapshot.nextAcceptanceOrdinal, (snapshot.orders.maxOfOrNull { it.acceptanceOrdinal } ?: 0) + 1),
-                nextExecutionGeneration = maxOf(snapshot.nextExecutionGeneration, (cursor?.executionGeneration ?: 0) + 1),
-                commandFingerprints = snapshot.commandFingerprints,
-                commandResults = snapshot.commandResults,
-                latestVirtualTime = snapshot.latestVirtualTime,
-                latestEvaluatedAt = listOfNotNull(snapshot.lastEventAt, lastAcceptedAt, lastReceivedAt).maxOrNull(),
-                latestEvaluatedElapsedNanos = null,
-                halted = snapshot.halted,
-                commitRevision = snapshot.commitRevision,
-            )
+            val ledger = replayToLedger(snapshot)
             ledger.snapshotCommitter = committer
-            if (cursor != null) {
-                ledger.quoteSequenceGuard.beginSession(cursor.source, cursor.pair, cursor.sessionId)
-                ledger.quoteSequenceGuard.markGap(cursor.source, cursor.pair, cursor.sessionId)
-            }
             if (ledger.state.halted) return ledger
 
-            // Ended process generations never carry pending orders into a new active feed.
+            val recoveryId = ledger.beginOrResumeRecovery()
+            // A failed/ambiguous durable RecoveryStarted commit halts the local instance. Do not
+            // attempt any cancellation or recovery-complete write against an uncertain revision.
+            if (ledger.state.halted) return ledger
             for (order in ledger.state.orders.values.filter { it.status.isPendingForRecovery() }.sortedBy { it.acceptanceOrdinal }) {
-                val recoveryCursor = cursor ?: order.acceptedCursor
+                val recoveryCursor = ledger.currentEventCursor() ?: order.acceptedCursor
                 val recoveryTime = ledger.state.latestVirtualTime ?: order.acceptedVirtualAt
                 val orderId = order.order.orderId
                 val commandId = "recovery-cancel:${order.acceptedCursor.executionGeneration}:${orderId.length}#$orderId"
-                val result = ledger.cancelOrder(order.order.orderId, commandId, recoveryTime, recoveryCursor)
+                val result = ledger.cancelOrder(order.order.orderId, commandId, recoveryTime, recoveryCursor, recoveryId)
                 if (result is LedgerResult.IntegrityFailure) return ledger
                 if (result is LedgerResult.Rejected) {
-                    ledger.commitState(ledger.state.copy(halted = true))
+                    ledger.haltForConflict(
+                        "recovery:${order.order.orderId}", "recovery cancellation was rejected",
+                        LedgerInputPayload.RecoveryCancellation(recoveryId, orderId, commandId),
+                        LedgerInputContext(virtualAt = recoveryTime, sessionId = recoveryCursor.sessionId, executionGeneration = recoveryCursor.executionGeneration, eventCursor = recoveryCursor),
+                    )
                     return ledger
                 }
             }
+            ledger.finishRecovery(recoveryId)
             return ledger
         }
     }
@@ -810,7 +1078,19 @@ class VirtualLedger(
     @Synchronized
     fun audit(): LedgerAuditResult {
         val result = LedgerAuditor.reconstruct(initialCash, state.entries, state.cash, state.lots, state.orders)
-        if (!result.valid && !state.halted) commitState(state.copy(halted = true))
+        if (!result.valid && !state.halted) {
+            val reason = result.errors.joinToString("; ")
+            commitState(
+                state.copy(halted = true),
+                LedgerInputRecord(
+                    sequence = state.inputJournal.last().sequence + 1,
+                    inputId = "integrity:audit:${state.commitRevision + 1}",
+                    payload = LedgerInputPayload.IntegrityFailure("ledger-audit", reason),
+                    context = LedgerInputContext(),
+                    result = LedgerInputResult.IntegrityHalted(reason),
+                ),
+            )
+        }
         return result
     }
 
@@ -996,7 +1276,12 @@ class VirtualLedger(
         return CloseResult(nextLots, after, entries)
     }
 
-    private fun haltForConflict(key: String, reason: String) {
+    private fun haltForConflict(
+        key: String,
+        reason: String,
+        causeInput: LedgerInputPayload? = null,
+        context: LedgerInputContext = LedgerInputContext(),
+    ) {
         val eventId = "integrity-conflict:${stable(key)}"
         val violation = LedgerEntry.OrderRejected(
             eventId = eventId,
@@ -1005,10 +1290,16 @@ class VirtualLedger(
             balanceBefore = state.cash,
             balanceAfter = state.cash,
         )
-        commitState(state.copy(
-            entries = state.entries + violation,
-            halted = true,
-        ))
+        commitState(
+            state.copy(entries = state.entries + violation, halted = true),
+            LedgerInputRecord(
+                sequence = state.inputJournal.last().sequence + 1,
+                inputId = "integrity:${stable(key)}",
+                payload = LedgerInputPayload.IntegrityFailure(key, reason, causeInput),
+                context = context,
+                result = LedgerInputResult.IntegrityHalted(reason),
+            ),
+        )
     }
 
     private fun isAfterAcceptance(order: AcceptedOrder, quote: MarketQuote): Boolean =

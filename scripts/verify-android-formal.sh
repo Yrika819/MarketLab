@@ -73,6 +73,69 @@ print(f"Instrumentation results: tests={tests} failures={failures} errors={error
 if status or tests < 1 or failures or errors or tests == skipped:
     raise SystemExit('Instrumentation did not execute and pass at least one test')
 PY
+
+    # These host-driven stages force-stop the target between separate instrumentations. They
+    # prove process replacement, not merely closing and reopening Room in one process.
+    test_class='com.yrika819.marketlab.persistence.VirtualLedgerProcessRecoveryInstrumentedTest'
+    runner='com.yrika819.marketlab.test/androidx.test.runner.AndroidJUnitRunner'
+    app_id='com.yrika819.marketlab'
+    process_log='app/build/formal-diagnostics/process-recovery.txt'
+    : > "$process_log"
+    run_process_stage() {
+      local method="$1" stage="$2" output="$3"
+      echo "=== process recovery stage: $stage ===" | tee -a "$process_log"
+      if ! adb shell am instrument -w -r -e class "$test_class#$method" -e marketlab_process_stage "$stage" "$runner" > "$output" 2>&1; then
+        cat "$output" | tee -a "$process_log"
+        return 1
+      fi
+      cat "$output" | tee -a "$process_log"
+      if grep -q 'FAILURES!!!' "$output" || ! grep -Eq 'OK \(1 tests?\)' "$output"; then
+        echo "Instrumentation stage $stage did not report a passing runner result" | tee -a "$process_log"
+        return 1
+      fi
+    }
+
+    adb shell am force-stop "$app_id"
+    run_process_stage prepareProcessDeathSnapshot prepare app/build/formal-diagnostics/process-prepare.txt
+    adb shell am force-stop "$app_id"
+    run_process_stage restoreAfterProcessDeathAndResumeSyntheticSession restart app/build/formal-diagnostics/process-restart.txt
+    adb shell am force-stop "$app_id"
+
+    run_process_stage prepareInterruptedRecoverySnapshot interrupt-prepare app/build/formal-diagnostics/recovery-prepare.txt
+    adb shell am force-stop "$app_id"
+    adb logcat -c
+    interrupt_output='app/build/formal-diagnostics/recovery-interrupt.txt'
+    adb shell am instrument -w -r -e class "$test_class#pauseAfterRecoveryStartForHostProcessTermination" \
+      -e marketlab_process_stage interrupt "$runner" > "$interrupt_output" 2>&1 &
+    instrumentation_pid=$!
+    stop_interrupted_runner() {
+      adb shell am force-stop "$app_id" || true
+      for _ in $(seq 1 30); do
+        kill -0 "$instrumentation_pid" 2>/dev/null || break
+        sleep 1
+      done
+      if kill -0 "$instrumentation_pid" 2>/dev/null; then
+        kill "$instrumentation_pid" 2>/dev/null || true
+      fi
+      wait "$instrumentation_pid" || true
+    }
+    marker=''
+    for _ in $(seq 1 120); do
+      marker="$(adb logcat -d -s MarketLabRecovery:I 2>/dev/null | rg 'MARKETLAB_RECOVERY_START_COMMITTED pid=[0-9]+' | tail -n 1 || true)"
+      [[ -n "$marker" ]] && break
+      sleep 1
+    done
+    if [[ -z "$marker" ]]; then
+      stop_interrupted_runner
+      cat "$interrupt_output" | tee -a "$process_log"
+      echo 'Process-recovery test did not reach the durable recovery-start boundary' | tee -a "$process_log"
+      exit 1
+    fi
+    echo "$marker" | tee -a "$process_log"
+    stop_interrupted_runner
+    cat "$interrupt_output" | tee -a "$process_log"
+    run_process_stage resumeRecoveryAfterSecondProcessDeath resume app/build/formal-diagnostics/recovery-resume.txt
+    echo 'Process death, recovery interruption, and restart stages passed.' | tee -a "$process_log"
     ;;
   *)
     echo "Usage: $0 {preflight|test}" >&2

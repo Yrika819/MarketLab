@@ -306,6 +306,7 @@ sealed interface LedgerEntry {
 data class LedgerSnapshot(
     val accountId: String,
     val initialCashJpy: BigDecimal,
+    val accountConfiguration: LedgerAccountConfiguration,
     val cashBalanceJpy: BigDecimal,
     val lots: List<VirtualLot>,
     val orders: List<AcceptedOrder>,
@@ -321,6 +322,7 @@ data class LedgerSnapshot(
     val processedMarketEvents: Map<String, MarketDataEvent> = emptyMap(),
     val commandFingerprints: Map<String, String> = emptyMap(),
     val commandResults: Map<String, LedgerResult> = emptyMap(),
+    val inputJournal: List<LedgerInputRecord> = emptyList(),
     val commitRevision: Long = 0,
 )
 
@@ -379,4 +381,11 @@ data class LedgerAuditResult(
     val reconstructedLots: List<VirtualLot>,
     val reconstructedOrders: List<AcceptedOrder>,
     val realizedProfitLossJpy: BigDecimal,
+)
+
+data class LedgerReplayResult(
+    val valid: Boolean,
+    val errors: List<String>,
+    val rebuiltSnapshot: LedgerSnapshot?,
+    val audit: LedgerAuditResult?,
 )
