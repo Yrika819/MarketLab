@@ -85,6 +85,40 @@ class VirtualLedgerPersistenceInstrumentedTest {
                     assertEquals(1, database.ledgerDao().inputs(ledger.accountId).size)
                     assertTrue(database.ledgerDao().journal(ledger.accountId).isEmpty())
                 }
+
+                var createArmed = false
+                var createInjected = false
+                val createAccountId = "create-fault-${boundary.name}"
+                val createStore = RoomLedgerSnapshotCommitter.withFaultInjector(database) { observed ->
+                    if (createArmed && !createInjected && observed == boundary) {
+                        createInjected = true
+                        throw IllegalStateException("injected account creation $boundary")
+                    }
+                }
+                createArmed = true
+                val createdLedger = try {
+                    VirtualLedger(
+                        accountId = createAccountId,
+                        instrument = VirtualInstrument(pair, BigDecimal("0.001")),
+                        initialCashJpy = BigDecimal("250000"),
+                        snapshotCommitter = createStore,
+                    )
+                } catch (failure: LedgerAccountCreationException) {
+                    assertTrue("account creation failure must remain explicit", failure.outcome is LedgerCommitOutcome.NotCommitted)
+                    null
+                }
+                assertTrue("account creation fault injector did not reach $boundary", createInjected)
+                if (boundary == LedgerCommitBoundary.AFTER_TRANSACTION_COMMIT) {
+                    assertNotNull("committed account creation must resolve after response loss", createdLedger)
+                    val durable = createStore.loadResult(createAccountId)
+                    assertTrue(durable is LedgerAccountLoadResult.Loaded)
+                    assertEquals(1, database.ledgerDao().inputs(createAccountId).size)
+                } else {
+                    assertNull("uncommitted account must not appear in memory", createdLedger)
+                    assertTrue(createStore.loadResult(createAccountId) is LedgerAccountLoadResult.NotFound)
+                    assertNull(database.ledgerDao().checkpoint(createAccountId))
+                    assertTrue(database.ledgerDao().inputs(createAccountId).isEmpty())
+                }
             } finally {
                 database.close()
                 context.deleteDatabase(name)
