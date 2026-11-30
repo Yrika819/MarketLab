@@ -25,6 +25,8 @@ class VirtualLedger(
         val reportedUnavailable: Boolean = false,
         val lastEventOrdinal: Long? = null,
         val latestQuote: MarketQuote? = null,
+        val lastEventAt: Instant? = null,
+        val lastEventElapsedNanos: Long? = null,
     )
 
     private data class State(
@@ -34,19 +36,23 @@ class VirtualLedger(
         val entries: List<LedgerEntry> = emptyList(),
         val feed: Feed = Feed(),
         val marketEventFingerprints: Map<String, String> = emptyMap(),
+        val seenSessionIds: Set<String> = emptySet(),
+        val nextAcceptanceOrdinal: Long = 1,
         val halted: Boolean = false,
     )
 
     private val quoteSequenceGuard = QuoteSequenceGuard()
     private val policyVersion = "virtual-ledger-v1"
     private val roundingRuleVersion = "JPY-HALF_UP-SETTLEMENT-EVENT-v1"
+    private val initialCash: BigDecimal
     private var state: State
 
     init {
         require(accountId.isNotBlank())
         require(initialCashJpy.signum() >= 0)
         require(initialCashJpy.stripTrailingZeros().scale() <= 0) { "JPY balance must be a whole number" }
-        state = State(initialCashJpy.setScale(0, RoundingMode.UNNECESSARY))
+        initialCash = initialCashJpy.setScale(0, RoundingMode.UNNECESSARY)
+        state = State(initialCash)
     }
 
     /**
@@ -73,10 +79,19 @@ class VirtualLedger(
             haltForConflict(sourceEventId, "market event key was replayed with different contents")
             return MarketEventResult.IntegrityFailure("market event key was replayed with different contents")
         }
+        val eventClock = eventClock(event) ?: return MarketEventResult.Rejected("event clock is unknown")
+        val (eventAt, eventElapsed) = eventClock
+        if (eventAt > evaluatedAt || eventElapsed > evaluatedElapsedNanos) {
+            return MarketEventResult.Rejected("event is in the future of its evaluation clock")
+        }
+        if (oldFeed.lastEventAt?.let { eventAt < it } == true ||
+            oldFeed.lastEventElapsedNanos?.let { eventElapsed < it } == true
+        ) return MarketEventResult.Rejected("market event clock regressed")
         val startsSession = event is MarketDataEvent.ConnectionChanged &&
             event.state == ConnectionState.CONNECTING &&
             (oldFeed.sessionId == null || sessionId != oldFeed.sessionId)
         if (startsSession) {
+            if (sessionId in state.seenSessionIds) return MarketEventResult.Rejected("a closed synthetic session cannot be reopened")
             if (oldFeed.sessionId != null && oldFeed.connection !in setOf(ConnectionState.STOPPED, ConnectionState.DISCONNECTED)) {
                 return MarketEventResult.Rejected("session switch requires a stopped or disconnected source")
             }
@@ -86,14 +101,13 @@ class VirtualLedger(
             }
             val lastOrdinal = oldFeed.lastEventOrdinal
             if (lastOrdinal == null) return MarketEventResult.Rejected("active event cursor is unknown")
-            if (ordinal < lastOrdinal) return MarketEventResult.Rejected("event ordinal is reversed")
+            if (ordinal <= lastOrdinal) return MarketEventResult.Rejected("event ordinal is not strictly increasing")
         }
 
         if (!startsSession && !isLegalTransition(event, oldFeed)) {
             return MarketEventResult.Rejected("illegal market-data state transition")
         }
 
-        val beforeReady = isCurrentlyReady(oldFeed, evaluatedAt, evaluatedElapsedNanos)
         var nextFeed: Feed
         var acceptedQuote: MarketQuote? = null
         var recoveryQuote = false
@@ -107,9 +121,11 @@ class VirtualLedger(
                 marketStatus = MarketStatus.UNKNOWN,
                 gapActive = oldFeed.sessionId != null,
                 lastEventOrdinal = ordinal,
+                lastEventAt = eventAt,
+                lastEventElapsedNanos = eventElapsed,
             )
         } else {
-            nextFeed = oldFeed.copy(lastEventOrdinal = ordinal)
+            nextFeed = oldFeed.copy(lastEventOrdinal = ordinal, lastEventAt = eventAt, lastEventElapsedNanos = eventElapsed)
             when (event) {
                 is MarketDataEvent.ConnectionChanged -> {
                     if (event.state in setOf(ConnectionState.DISCONNECTED, ConnectionState.STOPPED)) {
@@ -190,14 +206,14 @@ class VirtualLedger(
         var nextLots = state.lots
         var nextCash = state.cash
         val filledIds = mutableListOf<String>()
-        if (acceptedQuote != null && beforeReady && !recoveryQuote && !oldFeed.gapActive) {
+        if (acceptedQuote != null && !recoveryQuote && !oldFeed.gapActive) {
             val quote = acceptedQuote!!
             val snapshot = toSnapshot(nextFeed, evaluatedAt, evaluatedElapsedNanos)
             val readiness = QuoteAvailabilityEvaluator.classify(snapshot, evaluatedAt, evaluatedElapsedNanos, freshnessPolicy)
             if (readiness.availability == QuoteAvailability.AVAILABLE && quote.marketStatus == MarketStatus.OPEN) {
                 val eligibleOrders = nextOrders.values
                     .filter { it.status == OrderStatus.ACCEPTED }
-                    .sortedBy { it.order.orderId }
+                    .sortedBy { it.acceptanceOrdinal }
                     .filter { isAfterAcceptance(it, quote) }
                 for (accepted in eligibleOrders) {
                     val order = accepted.order
@@ -281,6 +297,7 @@ class VirtualLedger(
             entries = nextEntries,
             feed = nextFeed,
             marketEventFingerprints = state.marketEventFingerprints + (sourceEventId to fingerprint),
+            seenSessionIds = if (startsSession) state.seenSessionIds + sessionId else state.seenSessionIds,
         )
         return MarketEventResult.Applied(sourceEventId, filledIds)
     }
@@ -326,6 +343,7 @@ class VirtualLedger(
             acceptedAt = acceptedAt,
             acceptedElapsedNanos = acceptedElapsedNanos,
             acceptedAfterEventOrdinal = cursor,
+            acceptanceOrdinal = state.nextAcceptanceOrdinal,
             sessionId = sessionId,
             source = source,
             status = OrderStatus.ACCEPTED,
@@ -340,6 +358,7 @@ class VirtualLedger(
             acceptedAt = acceptedAt,
             acceptedElapsedNanos = acceptedElapsedNanos,
             acceptedAfterEventOrdinal = cursor,
+            acceptanceOrdinal = accepted.acceptanceOrdinal,
             sessionId = sessionId,
             source = source,
             policyVersion = policyVersion,
@@ -349,6 +368,7 @@ class VirtualLedger(
         state = state.copy(
             orders = state.orders + (order.orderId to accepted),
             entries = state.entries + entry,
+            nextAcceptanceOrdinal = state.nextAcceptanceOrdinal + 1,
         )
         return LedgerResult.Accepted(accepted)
     }
@@ -356,12 +376,48 @@ class VirtualLedger(
     @Synchronized
     fun snapshot(): LedgerSnapshot = LedgerSnapshot(
         accountId = accountId,
+        initialCashJpy = initialCash,
         cashBalanceJpy = state.cash,
         lots = state.lots.toList(),
         orders = state.orders.values.toList(),
         entries = state.entries.toList(),
         halted = state.halted,
     )
+
+    /** Reconstructs account and position state solely from the immutable event stream. */
+    @Synchronized
+    fun audit(): LedgerAuditResult {
+        val result = LedgerAuditor.reconstruct(initialCash, state.entries, state.cash, state.lots, state.orders)
+        if (!result.valid && !state.halted) state = state.copy(halted = true)
+        return result
+    }
+
+    /** One synchronized account view; open positions never turn unavailable marks into zero. */
+    @Synchronized
+    fun accountValuation(now: Instant, nowElapsedNanos: Long): AccountValuation {
+        val realized = state.entries.filterIsInstance<LedgerEntry.Settlement>()
+            .fold(BigDecimal.ZERO) { sum, entry -> sum.add(entry.roundedAmount) }
+        if (state.halted) {
+            return AccountValuation.Unavailable(initialCash, state.cash, realized, "ledger is halted")
+        }
+        if (state.lots.none { it.remainingQuantity.signum() > 0 }) {
+            return AccountValuation.Available(initialCash, state.cash, realized, BigDecimal.ZERO, state.cash, null)
+        }
+        if (nowElapsedNanos < 0) {
+            return AccountValuation.Unavailable(initialCash, state.cash, realized, "negative monotonic evaluation time")
+        }
+        val feed = state.feed
+        val readiness = QuoteAvailabilityEvaluator.classify(toSnapshot(feed, now, nowElapsedNanos), now, nowElapsedNanos, freshnessPolicy)
+        if (readiness.availability != QuoteAvailability.AVAILABLE) {
+            return AccountValuation.Unavailable(initialCash, state.cash, realized, "market quote is unavailable (${readiness.availability})")
+        }
+        val quote = feed.latestQuote ?: return AccountValuation.Unavailable(initialCash, state.cash, realized, "no current quote")
+        val unrealized = state.lots.fold(BigDecimal.ZERO) { sum, lot ->
+            val mark = if (lot.side == PositionSide.LONG) quote.bid else quote.ask
+            sum.add(unrealizedForLot(lot, mark))
+        }
+        return AccountValuation.Available(initialCash, state.cash, realized, unrealized, state.cash.add(unrealized), quoteIdentity(quote).eventId)
+    }
 
     /** Mark-to-market never substitutes zero for missing, stale, closed or unavailable input. */
     @Synchronized
@@ -433,7 +489,6 @@ class VirtualLedger(
         if (remaining.signum() != 0) throw LedgerInvariantException("close allocation did not consume the validated quantity")
         val rounded = exactTotal.setScale(0, RoundingMode.HALF_UP)
         val after = cash.add(rounded).setScale(0, RoundingMode.UNNECESSARY)
-        if (after.signum() < 0) throw LedgerInvariantException("settlement would make virtual JPY cash negative")
         val settlement = LedgerEntry.Settlement(
             eventId = "settlement:${stable(fillId)}",
             orderId = accepted.order.orderId,
@@ -474,12 +529,6 @@ class VirtualLedger(
             quote.receivedElapsedNanos > order.acceptedElapsedNanos &&
             quote.marketTime != null && quote.marketTime >= order.acceptedAt
 
-    private fun isCurrentlyReady(feed: Feed, now: Instant, elapsed: Long): Boolean {
-        if (feed.source == null || feed.sessionId == null || feed.lastEventOrdinal == null) return false
-        if (feed.connection != ConnectionState.CONNECTED || feed.marketStatus != MarketStatus.OPEN || feed.gapActive || feed.reportedUnavailable) return false
-        return QuoteAvailabilityEvaluator.classify(toSnapshot(feed, now, elapsed), now, elapsed, freshnessPolicy).availability == QuoteAvailability.AVAILABLE
-    }
-
     private fun toSnapshot(feed: Feed, now: Instant, elapsed: Long): MarketDataSnapshot {
         val source = feed.source ?: QuoteSource.Synthetic("uninitialized", 0L)
         val session = feed.sessionId ?: "uninitialized"
@@ -505,6 +554,19 @@ class VirtualLedger(
         is MarketDataEvent.Gap -> EventIdentity(event.source, event.pair, event.sessionId, event.eventOrdinal)
         is MarketDataEvent.QuoteReceived -> event.quote.let { quote ->
             EventIdentity(quote.source, quote.pair, quote.sessionId ?: "", quote.eventOrdinal ?: -1)
+        }
+    }
+
+    private fun eventClock(event: MarketDataEvent): Pair<Instant, Long>? = when (event) {
+        is MarketDataEvent.ConnectionChanged -> event.at to event.elapsedNanos
+        is MarketDataEvent.MarketStatusChanged -> event.at to event.elapsedNanos
+        is MarketDataEvent.AvailabilityChanged -> event.evaluatedAt to event.evaluatedElapsedNanos
+        is MarketDataEvent.Gap -> event.detectedAt to event.elapsedNanos
+        is MarketDataEvent.QuoteReceived -> event.quote.let { quote ->
+            val marketTime = quote.marketTime ?: return null
+            val generatedAt = quote.generatedAt ?: return null
+            if (marketTime > generatedAt || generatedAt > quote.receivedAt) return null
+            quote.receivedAt to quote.receivedElapsedNanos
         }
     }
 

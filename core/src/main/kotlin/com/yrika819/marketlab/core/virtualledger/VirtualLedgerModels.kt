@@ -84,6 +84,8 @@ data class AcceptedOrder(
     val acceptedElapsedNanos: Long,
     /** Last market event observed in the same synchronized ledger operation as this acceptance. */
     val acceptedAfterEventOrdinal: Long,
+    /** Monotone ledger-local acceptance order; never derived from the caller's ID. */
+    val acceptanceOrdinal: Long,
     val sessionId: String,
     val source: QuoteSource.Synthetic,
     val status: OrderStatus,
@@ -105,6 +107,7 @@ sealed interface LedgerEntry {
         val acceptedAt: Instant,
         val acceptedElapsedNanos: Long,
         val acceptedAfterEventOrdinal: Long,
+        val acceptanceOrdinal: Long,
         val sessionId: String,
         val source: QuoteSource.Synthetic,
         val policyVersion: String,
@@ -177,6 +180,7 @@ sealed interface LedgerEntry {
 
 data class LedgerSnapshot(
     val accountId: String,
+    val initialCashJpy: BigDecimal,
     val cashBalanceJpy: BigDecimal,
     val lots: List<VirtualLot>,
     val orders: List<AcceptedOrder>,
@@ -203,3 +207,29 @@ sealed interface UnrealizedValuation {
     data class Available(val amountJpy: BigDecimal, val quoteEventId: String) : UnrealizedValuation
     data class Unavailable(val reason: String) : UnrealizedValuation
 }
+
+sealed interface AccountValuation {
+    data class Available(
+        val initialCashJpy: BigDecimal,
+        val balanceJpy: BigDecimal,
+        val realizedProfitLossJpy: BigDecimal,
+        val unrealizedProfitLossJpy: BigDecimal,
+        val netAssetJpy: BigDecimal,
+        val quoteEventId: String?,
+    ) : AccountValuation
+    data class Unavailable(
+        val initialCashJpy: BigDecimal,
+        val balanceJpy: BigDecimal,
+        val realizedProfitLossJpy: BigDecimal,
+        val reason: String,
+    ) : AccountValuation
+}
+
+data class LedgerAuditResult(
+    val valid: Boolean,
+    val errors: List<String>,
+    val reconstructedCashJpy: BigDecimal,
+    val reconstructedLots: List<VirtualLot>,
+    val reconstructedOrders: List<AcceptedOrder>,
+    val realizedProfitLossJpy: BigDecimal,
+)

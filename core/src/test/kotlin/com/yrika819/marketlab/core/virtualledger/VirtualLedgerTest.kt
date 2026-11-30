@@ -14,8 +14,9 @@ class VirtualLedgerTest {
         val pair: CurrencyPair = CurrencyPair.of("EUR", "JPY"),
         val source: QuoteSource = QuoteSource.Synthetic("golden", 42L),
         val session: String = "session-1",
+        val priceIncrement: BigDecimal = bd("0.001"),
     ) {
-        val ledger = VirtualLedger("account-1", VirtualInstrument(pair, bd("0.001")), initialBalance)
+        val ledger = VirtualLedger("account-1", VirtualInstrument(pair, priceIncrement), initialBalance)
         val marketTime = Instant.parse("2025-01-02T10:00:00Z")
         private var ordinal = 0L
         private var sequence = 0L
@@ -51,7 +52,7 @@ class VirtualLedgerTest {
                 sessionId = sessionId,
                 eventOrdinal = ordinal,
                 marketStatus = MarketStatus.OPEN,
-                priceIncrement = bd("0.001"),
+                priceIncrement = priceIncrement,
             )
             lastQuote = quote
             quoteHistory += quote
@@ -190,6 +191,28 @@ class VirtualLedgerTest {
         assertEquals(bd("1001"), h.ledger.snapshot().cashBalanceJpy)
         assertEquals(listOf(bd("0.250"), bd("0.500")), h.ledger.snapshot().entries.filterIsInstance<LedgerEntry.Settlement>().map { it.unroundedAmount })
         assertEquals(listOf(bd("0"), bd("1")), h.ledger.snapshot().entries.filterIsInstance<LedgerEntry.Settlement>().map { it.roundedAmount })
+    }
+
+    @Test
+    fun negativeHalfYenRoundsAwayFromZeroAndLargePrecisionRemainsExact() {
+        val negativeHalf = Harness()
+        assertTrue(negativeHalf.accept(open("negative-half", "500", PositionSide.LONG)) is LedgerResult.Accepted)
+        applied(negativeHalf.quote("150.001", "150.003"))
+        assertTrue(negativeHalf.accept(close("negative-half-close", "500", PositionSide.LONG)) is LedgerResult.Accepted)
+        applied(negativeHalf.quote("150.002", "150.004"))
+        val negativeSettlement = negativeHalf.ledger.snapshot().entries.filterIsInstance<LedgerEntry.Settlement>().single()
+        assertEquals(bd("-0.500"), negativeSettlement.unroundedAmount)
+        assertEquals(bd("-1"), negativeSettlement.roundedAmount)
+        assertEquals(bd("999"), negativeHalf.ledger.snapshot().cashBalanceJpy)
+
+        val precise = Harness(priceIncrement = bd("0.00000001"))
+        assertTrue(precise.accept(open("large-precise", "100000000000000000000", PositionSide.LONG)) is LedgerResult.Accepted)
+        applied(precise.quote("150.00000001", "150.00000002"))
+        assertTrue(precise.accept(close("large-precise-close", "100000000000000000000", PositionSide.LONG)) is LedgerResult.Accepted)
+        applied(precise.quote("150.00000003", "150.00000004"))
+        val exact = precise.ledger.snapshot().entries.filterIsInstance<LedgerEntry.Settlement>().single().unroundedAmount
+        assertEquals(0, bd("1000000000000").compareTo(exact))
+        assertEquals(bd("1000000001000"), precise.ledger.snapshot().cashBalanceJpy)
     }
 
     @Test
@@ -433,20 +456,130 @@ class VirtualLedgerTest {
     }
 
     @Test
-    fun negativeCashInvariantHaltsAndRollsBackWholeCloseFill() {
-        val h = Harness(initialBalance = bd("0"))
+    fun confirmedLossMayMakeCashNegativeAndRemainsAnAuditableAccountingResult() {
+        val h = Harness(initialBalance = bd("1000"))
         assertTrue(h.accept(open("oversized-loss", "2000", PositionSide.LONG)) is LedgerResult.Accepted)
         applied(h.quote("150.001", "150.003"))
         assertTrue(h.accept(close("loss-close", "2000", PositionSide.LONG)) is LedgerResult.Accepted)
-        val result = h.quote("149.000", "149.002")
-        assertTrue(result is MarketEventResult.IntegrityFailure)
+        val result = h.quote("149.003", "149.005")
+        assertEquals(listOf("loss-close"), applied(result).filledOrderIds)
         val snapshot = h.ledger.snapshot()
-        assertTrue(snapshot.halted)
-        assertEquals(bd("0"), snapshot.cashBalanceJpy)
-        assertEquals(bd("2000"), snapshot.lots.single().remainingQuantity)
-        assertFalse(snapshot.entries.any { it.orderId == "loss-close" && it is LedgerEntry.Settlement })
-        assertTrue(snapshot.entries.filterIsInstance<LedgerEntry.OrderRejected>().any { it.reason.contains("INTEGRITY FAILURE") })
-        assertTrue(h.ledger.unrealizedValuation(h.marketTime, h.currentElapsed()) is UnrealizedValuation.Unavailable)
+        assertFalse(snapshot.halted)
+        assertEquals(bd("-1000"), snapshot.cashBalanceJpy)
+        assertEquals(bd("0"), snapshot.lots.single().remainingQuantity)
+        assertEquals(bd("-2000"), snapshot.entries.filterIsInstance<LedgerEntry.Settlement>().single().roundedAmount)
+        assertTrue(h.ledger.audit().valid)
+    }
+
+    @Test
+    fun firstEligibleQuoteAfterHeldQuoteExpiresIsNotSkipped() {
+        val h = Harness()
+        assertTrue(h.accept(open("first-fresh", "1", PositionSide.LONG)) is LedgerResult.Accepted)
+        val firstEligible = h.marketTime.plusSeconds(6)
+        val result = h.quote("150.001", "150.003", at = firstEligible)
+        assertEquals(listOf("first-fresh"), applied(result).filledOrderIds)
+        val fill = h.ledger.snapshot().entries.filterIsInstance<LedgerEntry.Fill>().single()
+        assertEquals(bd("150.003"), fill.price)
+        assertEquals(firstEligible, fill.quote.marketTime)
+        assertTrue(applied(h.quote("150.004", "150.006", at = firstEligible.plusSeconds(1))).filledOrderIds.isEmpty())
+    }
+
+    @Test
+    fun sameQuoteProcessesCloseOrdersByAcceptanceOrdinalNotOrderId() {
+        val h = Harness()
+        assertTrue(h.accept(open("position", "10", PositionSide.LONG)) is LedgerResult.Accepted)
+        applied(h.quote("150.001", "150.003"))
+        val zFirst = h.accept(close("Z-first", "6", PositionSide.LONG)) as LedgerResult.Accepted
+        val aSecond = h.accept(close("A-second", "6", PositionSide.LONG)) as LedgerResult.Accepted
+        assertTrue(zFirst.order.acceptanceOrdinal < aSecond.order.acceptanceOrdinal)
+        val result = applied(h.quote("150.004", "150.006"))
+        assertEquals(listOf("Z-first"), result.filledOrderIds)
+        assertEquals(OrderStatus.REJECTED, h.ledger.snapshot().orders.single { it.order.orderId == "A-second" }.status)
+        assertEquals(bd("4"), h.ledger.snapshot().lots.single { it.orderId == "position" }.remainingQuantity)
+    }
+
+    @Test
+    fun futureAndRegressedStateEventsDoNotChangeFeedOrConsumeOrdinal() {
+        val h = Harness()
+        val ordinal = h.currentOrdinal() + 1
+        val elapsed = h.currentElapsed() + 1
+        val future = MarketDataEvent.ConnectionChanged(
+            ConnectionState.DISCONNECTED, h.source, h.pair, h.session, ordinal,
+            h.marketTime.plusSeconds(1), elapsed,
+        )
+        assertTrue(h.ledger.onMarketEvent(future, h.marketTime, elapsed) is MarketEventResult.Rejected)
+        val reversed = MarketDataEvent.MarketStatusChanged(
+            MarketStatus.CLOSED, h.source, h.pair, h.session, ordinal,
+            h.marketTime.minusSeconds(1), elapsed,
+        )
+        assertTrue(h.ledger.onMarketEvent(reversed, h.marketTime, elapsed) is MarketEventResult.Rejected)
+        val clockReversed = MarketDataEvent.AvailabilityChanged(
+            h.source, h.pair, h.session, ordinal, QuoteAvailability.DATA_UNAVAILABLE,
+            h.marketTime, h.currentElapsed() - 1,
+        )
+        assertTrue(h.ledger.onMarketEvent(clockReversed, h.marketTime, h.currentElapsed()) is MarketEventResult.Rejected)
+        assertTrue(applied(h.quote("150.001", "150.003")).filledOrderIds.isEmpty())
+        assertTrue(h.accept(open("valid-follow-up", "1", PositionSide.LONG)) is LedgerResult.Accepted)
+    }
+
+    @Test
+    fun delayedConnectingFromEndedSessionCannotRestoreThatSession() {
+        val h = Harness()
+        h.connection(ConnectionState.DISCONNECTED)
+        h.connection(ConnectionState.CONNECTING, "session-2")
+        h.connection(ConnectionState.CONNECTED_NO_DATA, "session-2")
+        h.connection(ConnectionState.DISCONNECTED, "session-2")
+        val delayed = MarketDataEvent.ConnectionChanged(
+            ConnectionState.CONNECTING, h.source, h.pair, "session-1", 10_000,
+            h.marketTime, h.currentElapsed() + 1,
+        )
+        assertTrue(h.ledger.onMarketEvent(delayed, h.marketTime, h.currentElapsed() + 1) is MarketEventResult.Rejected)
+        assertTrue(h.ledger.acceptOrder(open("session-2-order", "1", PositionSide.LONG), h.marketTime, h.currentElapsed()) is LedgerResult.Rejected)
+    }
+
+    @Test
+    fun auditReconstructsCashOrdersLotsAndDetectsJournalCorruption() {
+        val h = Harness()
+        assertTrue(h.accept(open("audit-open", "500", PositionSide.LONG)) is LedgerResult.Accepted)
+        applied(h.quote("150.001", "150.003"))
+        assertTrue(h.accept(close("audit-close", "500", PositionSide.LONG)) is LedgerResult.Accepted)
+        applied(h.quote("150.004", "150.006"))
+        val audit = h.ledger.audit()
+        assertTrue(audit.errors.toString(), audit.valid)
+        assertEquals(bd("1001"), audit.reconstructedCashJpy)
+        assertEquals(bd("1"), audit.realizedProfitLossJpy)
+        assertEquals(bd("0"), audit.reconstructedLots.single().remainingQuantity)
+
+        val snap = h.ledger.snapshot()
+        val altered = snap.entries.toMutableList()
+        val settlementIndex = altered.indexOfFirst { it is LedgerEntry.Settlement }
+        val settlement = altered[settlementIndex] as LedgerEntry.Settlement
+        altered[settlementIndex] = settlement.copy(roundedAmount = bd("2"), balanceAfter = bd("1002"))
+        val corrupted = LedgerAuditor.reconstruct(snap.initialCashJpy, altered, snap.cashBalanceJpy, snap.lots, snap.orders.associateBy { it.order.orderId })
+        assertFalse(corrupted.valid)
+        assertTrue(corrupted.errors.any { it.contains("rounding") || it.contains("balanceAfter") })
+        val duplicated = snap.entries + settlement
+        val duplicateAudit = LedgerAuditor.reconstruct(snap.initialCashJpy, duplicated, snap.cashBalanceJpy, snap.lots, snap.orders.associateBy { it.order.orderId })
+        assertFalse(duplicateAudit.valid)
+        assertTrue(duplicateAudit.errors.any { it.contains("duplicate") })
+    }
+
+    @Test
+    fun accountValuationUsesOneSnapshotAndUnavailableMarksStayUnavailable() {
+        val h = Harness()
+        val empty = h.ledger.accountValuation(h.marketTime, h.currentElapsed()) as AccountValuation.Available
+        assertEquals(bd("1000"), empty.initialCashJpy)
+        assertEquals(bd("0"), empty.unrealizedProfitLossJpy)
+        assertEquals(bd("1000"), empty.netAssetJpy)
+        assertEquals(null, empty.quoteEventId)
+
+        assertTrue(h.accept(open("marked-account", "500", PositionSide.LONG)) is LedgerResult.Accepted)
+        applied(h.quote("150.001", "150.003"))
+        val marked = h.ledger.accountValuation(h.marketTime, h.currentElapsed()) as AccountValuation.Available
+        assertEquals(bd("-1.000"), marked.unrealizedProfitLossJpy)
+        assertEquals(bd("999.000"), marked.netAssetJpy)
+        assertNotNull(marked.quoteEventId)
+        assertTrue(h.ledger.accountValuation(h.marketTime.plusSeconds(10), h.currentElapsed() + 10_000_000_000L) is AccountValuation.Unavailable)
     }
 
     @Test

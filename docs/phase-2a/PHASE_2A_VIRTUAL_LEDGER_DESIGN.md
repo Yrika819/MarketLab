@@ -1,6 +1,6 @@
 # Phase 2A: Synthetic-only virtual execution and JPY ledger design
 
-**Status:** implementation authorized after PR #3 integration and main verification. This phase remains synthetic-only and Draft-PR-only; merge requires a separate Owner decision.
+**Status:** Phase 2A-R1 limited accounting corrections are authorized on PR #4. The scope remains synthetic-only. PR #4 merge is separately conditional on same-HEAD evidence and the 2026-11-30 15:00 JST cutoff.
 
 ## Scope and hard boundary
 
@@ -10,7 +10,7 @@ The module takes immutable input events and configuration and produces a replaya
 
 ## Account, amount and price representation
 
-- The initial account denomination and settlement currency are JPY. The virtual cash balance is a non-negative `BigDecimal` constrained to scale 0 at the ledger boundary. A settlement that would make cash negative halts the ledger without committing that fill. No `Float` or `Double` is permitted in price, quantity, balance, P/L, fee or rounding calculations.
+- The initial account denomination and settlement currency are JPY. Initial virtual cash is a non-negative `BigDecimal` constrained to whole yen. Realized losses are recorded in full and may make the cash balance negative. A negative balance is an accounting result, not ledger corruption; the ledger never clips losses, refuses settlement solely for insufficient simulated cash, or resets a negative balance to zero. No `Float` or `Double` is permitted in price, quantity, balance, P/L, fee or rounding calculations.
 - Instrument prices use `BigDecimal` and the `priceIncrement` carried by the synthetic instrument. Quote identity includes synthetic source, scenario, seed, pair, session and event ordinal.
 - Contract quantity is a positive whole number of base-currency units represented as `BigDecimal` with scale 0. Fractional units are rejected in the initial policy.
 - JPY settlement rounding is the explicit versioned `HALF_UP` policy to whole yen. For one close-fill/settlement event, exact unrounded P/L across all FIFO allocations is summed first, then rounded once. Separate partial-close orders are separate settlement events and each rounds once; the resulting difference from one combined close is specified and covered by golden tests.
@@ -25,6 +25,9 @@ The module takes immutable input events and configuration and produces a replaya
 - Spread is already represented by entry/exit sides. The engine does not subtract a second spread charge. Phase 2A virtual fees and slippage are fixed at zero; no fee or slippage input is exposed.
 - `acceptOrder()` and `onMarketEvent()` serialize on the same ledger monitor. Order acceptance captures the latest event ordinal in that operation; each quote fill re-evaluates the ledger-owned current feed state and quote freshness. A cached `QuoteReadiness` or caller-supplied snapshot is not accepted. The fill needs a later event ordinal, later monotonic receipt and a market timestamp at or after acceptance. Equal wall timestamps are valid only with that proven later event position.
 - Gap, close, disconnect, reconnect/session change and stale/unavailable context block fills and cancel pending orders as specified by the reducer. The first fresh quote that recovers a gap establishes readiness but does not itself fill an order. Unknown event cursor, mismatched source/pair/session and stale/future prices fail closed.
+- A quote that becomes stale while an order is waiting does not by itself cancel that order. The first later quote that independently passes all source, pair, session, ordering, clock, market and freshness checks is the fill candidate; the reducer does not skip it because the previously held quote was stale. Explicit Gap, disconnect, close and session change still cancel waiting orders.
+- Every accepted order receives a unique increasing ledger-local acceptance ordinal. Orders eligible on the same quote are processed in that order, independent of order-ID spelling; FIFO lot order follows actual opening fill order.
+- Non-quote market events are also checked against the evaluation wall clock, monotonic clock, prior event clock and active session before they can mutate state. A session ID cannot be reopened after it has been ended; delayed old-session `CONNECTING` events cannot restore it.
 
 ## Positions, FIFO and partial close
 
@@ -38,7 +41,7 @@ Ledger writes are immutable, ordered events reduced into balances and positions.
 
 The event key is unique within the virtual account and includes the source session/event ordinal plus deterministic allocation index. Replaying the same order or market-event key with the same payload produces no second balance mutation. A different payload under an existing key is an integrity failure and halts the simulation. Re-running the same ordered synthetic inputs and order commands must produce identical normalized entries and final balances; no mutable “balance only” shortcut is allowed.
 
-Opening/closing virtual activity and realized/unrealized P/L remain separate ledger facts. Unrealized P/L is a derived view and is never posted as cash. No deposits, withdrawals, transfers, payments, external-account links, credential capture or real/virtual conversion exist.
+Opening/closing virtual activity and realized/unrealized P/L remain separate ledger facts. Unrealized P/L is a derived view and is never posted as cash. A synchronized account valuation reports initial funds, balance, realized P/L, unrealized P/L and net assets from one state. With no open quantity, unrealized P/L is zero and net assets equal balance; with open quantity and no eligible mark, unrealized P/L and net assets are explicitly unavailable. An independent journal auditor reconstructs balances, realized P/L, orders and FIFO lots from entries and compares them to reducer state. No deposits, withdrawals, transfers, payments, external-account links, credential capture or real/virtual conversion exist.
 
 ## Deterministic synthetic input contract
 
@@ -53,7 +56,7 @@ No synthetic currency conversion is implemented in Phase 2A. Any future conversi
 3. **FIFO and partial closes:** multiple lots, partial allocation across several lots, remainder preservation, exact zero-close behavior, over-close rejection and no cross-side/instrument allocation.
 4. **Order-time proof:** event later than acceptance; same wall timestamp accepted only with later event ordinal and monotonic receive proof; unknown/equal/older cursor rejected; stale/future/closed/gap/disconnected input rejected.
 5. **JPY boundary and valuation:** JPY quote settlement succeeds; non-JPY quote currency is rejected; unavailable mark-to-market remains an explicit unavailable result and never a numeric zero.
-6. **Replay/integrity:** identical seed/input yields identical ledger and final position state; repeated order/event key does not double post; conflicting duplicate key halts; close allocations, settlement and balance commit atomically; a negative-cash invariant failure rolls back and halts.
+6. **Replay/integrity:** identical seed/input yields identical ledger and final position state; repeated order/event key does not double post; conflicting duplicate key halts; close allocations, settlement and balance commit atomically; audit independently replays and detects altered or missing ledger facts. Negative cash after a confirmed loss remains a valid accounted balance.
 7. **Boundary/safety:** synthetic source only, read-only market feed contract, no network/credential/payment/broker order capabilities, no live quote fixture/log/artifact, SAF-001–SAF-010 scan and review.
 
 ## Stop conditions
