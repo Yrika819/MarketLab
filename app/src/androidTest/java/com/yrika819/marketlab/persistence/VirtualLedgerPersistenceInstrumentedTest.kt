@@ -111,24 +111,62 @@ class VirtualLedgerPersistenceInstrumentedTest {
             val checkpoint = v1.ledgerDao().checkpoint("migration-account")
             val journal = v1.ledgerDao().journal("migration-account")
             val inputs = v1.ledgerDao().inputs("migration-account")
+            val oldSql = v1.openHelper.writableDatabase
+            val oldVersion = oldSql.query("PRAGMA user_version").use { it.moveToFirst(); it.getLong(0) }
+            assertEquals(1L, oldVersion)
+            val oldIndexes = migrationIndexDefinitions(oldSql)
             v1.close()
             val v2 = Room.databaseBuilder(context, TestMigrationDatabase::class.java, name)
                 .addMigrations(TEST_MIGRATION_1_2).allowMainThreadQueries().build()
             try {
                 val sql = v2.openHelper.writableDatabase
                 assertEquals(2L, sql.query("PRAGMA user_version").use { it.moveToFirst(); it.getLong(0) })
+                val newIndexes = migrationIndexDefinitions(sql)
+                assertEquals(oldIndexes, newIndexes)
                 assertEquals(1L, sql.query("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='migration_test_metadata'").use { it.moveToFirst(); it.getLong(0) })
                 assertEquals(checkpoint, v2.ledgerDao().checkpoint("migration-account"))
                 assertEquals(journal, v2.ledgerDao().journal("migration-account"))
                 assertEquals(inputs, v2.ledgerDao().inputs("migration-account"))
                 val actual = com.yrika819.marketlab.core.virtualledger.LedgerSnapshotCodec.decode(v2.ledgerDao().checkpoint("migration-account")!!.snapshotJson)
                 assertEquals(before, actual)
-                assertTrue(VirtualLedger.replay(actual).valid)
+                val json = kotlinx.serialization.json.Json { encodeDefaults = true; explicitNulls = true; classDiscriminator = "recordType" }
+                val entries = v2.ledgerDao().journal("migration-account").map { json.decodeFromString(LedgerEntry.serializer(), it.payloadJson) }
+                val records = v2.ledgerDao().inputs("migration-account").map { json.decodeFromString(com.yrika819.marketlab.core.virtualledger.LedgerInputRecord.serializer(), it.payloadJson) }
+                assertEquals(actual.entries, entries)
+                assertEquals(actual.inputJournal, records)
+                val replay = VirtualLedger.replay(actual)
+                assertTrue(replay.errors.toString(), replay.valid && replay.errors.isEmpty())
+                val audit = requireNotNull(replay.audit)
+                assertTrue(audit.errors.toString(), audit.valid && audit.errors.isEmpty())
+                assertEquals(actual, replay.rebuiltSnapshot)
+                android.util.Log.i("MarketLabMigration", "SUCCESS api=${android.os.Build.VERSION.SDK_INT} testId=$name version=$oldVersion->2 indexes=$newIndexes revision=${actual.commitRevision} sequence=${actual.inputJournal.last().sequence} entries=${entries.size} inputs=${records.size} replay=${replay.valid} audit=${audit.valid} auditErrors=${audit.errors}")
             } finally { v2.close() }
         } finally {
             v1.close()
             context.deleteDatabase(name)
         }
+    }
+
+    private fun migrationIndexDefinitions(db: androidx.sqlite.db.SupportSQLiteDatabase): List<String> {
+        val result = mutableListOf<String>()
+        for (table in listOf("ledger_checkpoint", "ledger_journal", "ledger_input_journal")) {
+            db.query("PRAGMA index_list('$table')").use { cursor ->
+                while (cursor.moveToNext()) {
+                    val name = cursor.getString(cursor.getColumnIndexOrThrow("name"))
+                    val unique = cursor.getInt(cursor.getColumnIndexOrThrow("unique"))
+                    val origin = cursor.getString(cursor.getColumnIndexOrThrow("origin"))
+                    val definition = db.query("SELECT sql FROM sqlite_master WHERE type='index' AND name=?", arrayOf(name)).use { c ->
+                        check(c.moveToFirst()); if (c.isNull(0)) null else c.getString(0)
+                    }
+                    val columns = mutableListOf<String>()
+                    db.query("PRAGMA index_info('${name.replace("'", "''")}')").use { c ->
+                        while (c.moveToNext()) columns.add("${c.getInt(0)}:${c.getInt(1)}:${c.getString(2)}")
+                    }
+                    result.add("$table|$name|unique=$unique|origin=$origin|sql=$definition|columns=$columns")
+                }
+            }
+        }
+        return result.sorted()
     }
 
     private fun populateMigrationFixture(ledger: VirtualLedger, session: String) {
