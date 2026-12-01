@@ -195,6 +195,9 @@ class RoomLedgerSnapshotCommitter private constructor(
                     if (dao.journal(snapshot.accountId).isNotEmpty() || dao.inputs(snapshot.accountId).isNotEmpty()) {
                         throw CorruptAccountState("orphan journal rows exist without an account checkpoint")
                     }
+                    dao.insertInputs(listOf(inputEntity(snapshot.accountId, snapshot.inputJournal.single())))
+                    faultInjector?.invoke(LedgerCommitBoundary.AFTER_INPUT_JOURNAL_WRITE)
+                    // Account creation has no financial journal write; boundary C is not applicable.
                     dao.insertCheckpoint(
                         LedgerCheckpointEntity(
                             accountId = snapshot.accountId,
@@ -206,9 +209,6 @@ class RoomLedgerSnapshotCommitter private constructor(
                             snapshotJson = snapshotJson,
                         ),
                     )
-                    dao.insertInputs(listOf(inputEntity(snapshot.accountId, snapshot.inputJournal.single())))
-                    faultInjector?.invoke(LedgerCommitBoundary.AFTER_INPUT_JOURNAL_WRITE)
-                    faultInjector?.invoke(LedgerCommitBoundary.AFTER_FINANCIAL_JOURNAL_WRITE)
                     faultInjector?.invoke(LedgerCommitBoundary.AFTER_CHECKPOINT_WRITE)
                 } else {
                     if (old == null) throw RevisionConflict("account does not exist", actual = null)
@@ -268,9 +268,9 @@ class RoomLedgerSnapshotCommitter private constructor(
                         )
                     }
                     val inputSuffix = snapshot.inputJournal.drop(oldInputs.size).map { inputEntity(snapshot.accountId, it) }
-                    if (suffix.isNotEmpty()) dao.insertJournal(suffix)
                     if (inputSuffix.isNotEmpty()) dao.insertInputs(inputSuffix)
                     faultInjector?.invoke(LedgerCommitBoundary.AFTER_INPUT_JOURNAL_WRITE)
+                    if (suffix.isNotEmpty()) dao.insertJournal(suffix)
                     faultInjector?.invoke(LedgerCommitBoundary.AFTER_FINANCIAL_JOURNAL_WRITE)
                     val updates = dao.updateCheckpointIfRevision(
                         accountId = snapshot.accountId,

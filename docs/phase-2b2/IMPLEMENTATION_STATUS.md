@@ -2,6 +2,10 @@
 
 **Status: PARTIAL; Draft review only. Not ready to merge.** This implementation began only after PR #5 was merged and the resulting `main` SHA, tree and Required CI were verified. It is limited to synthetic market events and virtual JPY ledger data.
 
+## Independent review remediation — pending final validation
+
+The independent review identified that the old B and C fault hooks both followed both journal writes. The update path now writes the input journal before B, then financial journal before C, then checkpoint/revision before D. Account creation writes input before B and checkpoint before D; C is N/A because no financial row is written. A test observes distinct in-transaction row counts at B and C for a multi-fill event. Historical PASS counts below describe the former hook placement and must not be treated as validation of the corrected boundaries. The OS permission fixture now sends an update through the real Room committer and asserts a fail-closed result, halted memory, a database access failure, and preservation after restoring permissions. Final clean Cloud and same-HEAD CI/Formal verification remain required; report their exact results in the PR body. P-R6-D replay's independent audit has been accepted by independent review, while the overall review remains open.
+
 ## 2026-11-30 final remediation snapshot
 
 PR #6 remains OPEN / Draft on `feature/phase-2b2-ledger-persistence`, based on main `7be004150d495736437b875961ca60cf35c572f2`. Latest source and test HEAD: `d3bf29733d070f7346f454023700f99a37fab492`. This update is limited to synthetic market data and the virtual JPY ledger. Overall status remains **PARTIAL** because P-R6 filesystem-level write denial and forward migration have not been verified.

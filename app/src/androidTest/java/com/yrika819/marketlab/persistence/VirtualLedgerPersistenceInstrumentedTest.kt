@@ -197,7 +197,11 @@ class VirtualLedgerPersistenceInstrumentedTest {
             db = openDb()
             val store = RoomLedgerSnapshotCommitter(db)
             val pair = CurrencyPair.of("EUR", "JPY")
-            val ledger = VirtualLedger("permission-account", VirtualInstrument(pair, BigDecimal("0.001")), BigDecimal("75000"), snapshotCommitter = store)
+            var delegate: LedgerSnapshotCommitter = store
+            val switchingCommitter = object : LedgerSnapshotCommitter {
+                override fun commit(expectedRevision: Long?, snapshot: LedgerSnapshot): LedgerCommitOutcome = delegate.commit(expectedRevision, snapshot)
+            }
+            val ledger = VirtualLedger("permission-account", VirtualInstrument(pair, BigDecimal("0.001")), BigDecimal("75000"), snapshotCommitter = switchingCommitter)
             val feed = MatrixSyntheticFeed(ledger, pair, "permission-session")
             feed.connectAndQuote("150.000", "150.002")
             assertTrue(feed.accept(openOrder("permission-open", "1000", PositionSide.LONG)) is LedgerResult.Accepted)
@@ -218,9 +222,17 @@ class VirtualLedgerPersistenceInstrumentedTest {
             val roomAttempt = runCatching {
                 db = openDb()
                 val reopened = RoomLedgerSnapshotCommitter(db!!)
+                delegate = reopened
+                val update = feed.nextQuote("150.006", "150.008")
+                val result = ledger.onMarketEvent(update.event, update.at, update.elapsedNanos, update.at)
+                assertTrue("restricted update must fail closed: $result", result is MarketEventResult.IntegrityFailure)
+                assertTrue("failed update must halt ledger", ledger.snapshot().halted)
+                assertEquals(before, ledger.snapshot().copy(halted = before.halted))
                 val restored = reopened.restoreLedger("permission-account")
                 check(restored != null && !restored.snapshot().halted) { "Room recovery could not write under restricted permissions" }
             }
+            assertNotNull("Room must reject access under OS permission restriction", roomAttempt.exceptionOrNull())
+            assertTrue("expected a database access failure: ${roomAttempt.exceptionOrNull()}", roomAttempt.exceptionOrNull() is LedgerAccountUnavailableException || roomAttempt.exceptionOrNull() is SQLiteException)
             android.util.Log.i("MarketLabOsPermission", "ROOM_ATTEMPT result=${roomAttempt.exceptionOrNull()?.let { it.javaClass.name + ": " + it.message } ?: "unexpectedly writable"}")
             db?.close()
             db = null
@@ -663,6 +675,10 @@ class VirtualLedgerPersistenceInstrumentedTest {
                     assertTrue(database.ledgerDao().journal(ledger.accountId).isEmpty())
                 }
 
+                if (boundary == LedgerCommitBoundary.AFTER_FINANCIAL_JOURNAL_WRITE) {
+                    android.util.Log.i("MarketLabFaultMatrix", "N/A operation=account-create boundary=$boundary reason=no-financial-write")
+                    continue
+                }
                 var createArmed = false
                 var createInjected = false
                 val createAccountId = "create-fault-${boundary.name}"
@@ -938,16 +954,34 @@ class VirtualLedgerPersistenceInstrumentedTest {
         try {
             val pair = CurrencyPair.of("EUR", "JPY")
             val fault = CommitFaultPlan()
-            val store = RoomLedgerSnapshotCommitter.withFaultInjector(database, fault::observe)
+            var baselineInputs = -1
+            var baselineEntries = -1
+            var observedBoundary = false
+            val store = RoomLedgerSnapshotCommitter.withFaultInjector(database) { observed ->
+                if (case == "market-limit-stop-fill" && observed == boundary && baselineInputs >= 0 &&
+                    (boundary == LedgerCommitBoundary.AFTER_INPUT_JOURNAL_WRITE || boundary == LedgerCommitBoundary.AFTER_FINANCIAL_JOURNAL_WRITE)) {
+                    val inputs = database.ledgerDao().inputs(accountId).size
+                    val entries = database.ledgerDao().journal(accountId).size
+                    assertEquals(baselineInputs + 1, inputs)
+                    if (boundary == LedgerCommitBoundary.AFTER_INPUT_JOURNAL_WRITE) assertEquals(baselineEntries, entries)
+                    else assertTrue("financial write must exist at C", entries > baselineEntries)
+                    observedBoundary = true
+                    android.util.Log.i("MarketLabFaultMatrix", "BOUNDARY_STATE boundary=$boundary inputs=$inputs financial=$entries baselineInputs=$baselineInputs baselineFinancial=$baselineEntries")
+                }
+                fault.observe(observed)
+            }
             val ledger = VirtualLedger(accountId, VirtualInstrument(pair, BigDecimal("0.001")), BigDecimal("250000"), snapshotCommitter = store)
             val feed = MatrixSyntheticFeed(ledger, pair, "matrix-$case-${boundary.name}")
             feed.connectAndQuote("150.000", "150.002")
             val scenario = prepareOperationScenario(case, ledger, feed)
             val before = ledger.snapshot()
+            baselineInputs = before.inputJournal.size
+            baselineEntries = before.entries.size
 
             fault.arm(boundary)
             val result = scenario.execute(ledger)
             assertTrue("$case did not reach injected boundary $boundary", fault.injected)
+            if (case == "market-limit-stop-fill" && (boundary == LedgerCommitBoundary.AFTER_INPUT_JOURNAL_WRITE || boundary == LedgerCommitBoundary.AFTER_FINANCIAL_JOURNAL_WRITE)) assertTrue(observedBoundary)
             val durable = store.load(accountId)!!
             if (boundary == LedgerCommitBoundary.AFTER_TRANSACTION_COMMIT) {
                 assertTrue("$case did not resolve its committed result: $result", scenario.isSuccess(result))
