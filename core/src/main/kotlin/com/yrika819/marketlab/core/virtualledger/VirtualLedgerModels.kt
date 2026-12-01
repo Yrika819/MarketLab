@@ -1,11 +1,17 @@
+@file:UseSerializers(com.yrika819.marketlab.core.serialization.BigDecimalAsStringSerializer::class, com.yrika819.marketlab.core.serialization.InstantAsStringSerializer::class)
+
 package com.yrika819.marketlab.core.virtualledger
 
 import com.yrika819.marketlab.core.marketdata.CurrencyPair
+import com.yrika819.marketlab.core.marketdata.MarketDataEvent
 import com.yrika819.marketlab.core.marketdata.QuoteSource
 import java.math.BigDecimal
 import java.time.Instant
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.UseSerializers
 
 /** Terms for a synthetic instrument. This core intentionally supports only JPY-quoted pairs. */
+@Serializable
 data class VirtualInstrument(
     val pair: CurrencyPair,
     val priceIncrement: BigDecimal,
@@ -17,13 +23,19 @@ data class VirtualInstrument(
     }
 }
 
+@Serializable
 enum class PositionSide { LONG, SHORT }
+@Serializable
 enum class OrderAction { OPEN, CLOSE }
+@Serializable
 enum class VirtualOrderKind { MARKET, LIMIT, STOP }
+@Serializable
 enum class OrderStatus { ACCEPTED, WORKING, TRIGGERED, FILLED, CANCELLED, EXPIRED, REJECTED }
+@Serializable
 enum class ExecutionPriceSide { BID, ASK }
 
 /** Full causal position in one ledger execution, including reconnect generation. */
+@Serializable
 data class LedgerEventCursor(
     val source: QuoteSource.Synthetic,
     val pair: CurrencyPair,
@@ -44,6 +56,7 @@ data class LedgerEventCursor(
     ).joinToString("|")
 }
 
+@Serializable
 data class VirtualOrder(
     val orderId: String,
     val pair: CurrencyPair,
@@ -67,6 +80,7 @@ data class VirtualOrder(
 }
 
 /** Stable identity of one accepted synthetic quote event; values are normalized for identity keys. */
+@Serializable
 data class SyntheticQuoteIdentity(
     val scenarioId: String,
     val seed: Long,
@@ -95,6 +109,7 @@ data class SyntheticQuoteIdentity(
     }
 }
 
+@Serializable
 data class VirtualLot(
     val lotId: String,
     val orderId: String,
@@ -108,6 +123,7 @@ data class VirtualLot(
     val policyVersion: String,
 )
 
+@Serializable
 data class AcceptedOrder(
     val order: VirtualOrder,
     val acceptedAt: Instant,
@@ -125,12 +141,14 @@ data class AcceptedOrder(
     val status: OrderStatus,
 )
 
+@Serializable
 sealed interface LedgerEntry {
     val eventId: String
     val orderId: String
     val balanceBefore: BigDecimal
     val balanceAfter: BigDecimal
 
+    @Serializable
     data class OrderAccepted(
         override val eventId: String,
         override val orderId: String,
@@ -153,6 +171,7 @@ sealed interface LedgerEntry {
         override val balanceAfter: BigDecimal,
     ) : LedgerEntry
 
+    @Serializable
     data class OrderRejected(
         override val eventId: String,
         override val orderId: String,
@@ -165,6 +184,7 @@ sealed interface LedgerEntry {
         override val balanceAfter: BigDecimal,
     ) : LedgerEntry
 
+    @Serializable
     data class OrderCancelled(
         override val eventId: String,
         override val orderId: String,
@@ -177,6 +197,7 @@ sealed interface LedgerEntry {
         override val balanceAfter: BigDecimal,
     ) : LedgerEntry
 
+    @Serializable
     data class OrderStateTransition(
         override val eventId: String,
         override val orderId: String,
@@ -191,6 +212,7 @@ sealed interface LedgerEntry {
         override val balanceAfter: BigDecimal,
     ) : LedgerEntry
 
+    @Serializable
     data class OrderTriggered(
         override val eventId: String,
         override val orderId: String,
@@ -204,6 +226,7 @@ sealed interface LedgerEntry {
         override val balanceAfter: BigDecimal,
     ) : LedgerEntry
 
+    @Serializable
     data class OrderExpired(
         override val eventId: String,
         override val orderId: String,
@@ -217,6 +240,7 @@ sealed interface LedgerEntry {
         override val balanceAfter: BigDecimal,
     ) : LedgerEntry
 
+    @Serializable
     data class VirtualTimeAdvanced(
         override val eventId: String,
         override val orderId: String = "",
@@ -227,6 +251,7 @@ sealed interface LedgerEntry {
         override val balanceAfter: BigDecimal,
     ) : LedgerEntry
 
+    @Serializable
     data class Fill(
         override val eventId: String,
         override val orderId: String,
@@ -244,6 +269,7 @@ sealed interface LedgerEntry {
         override val balanceAfter: BigDecimal,
     ) : LedgerEntry
 
+    @Serializable
     data class Allocation(
         override val eventId: String,
         override val orderId: String,
@@ -260,6 +286,7 @@ sealed interface LedgerEntry {
         override val balanceAfter: BigDecimal,
     ) : LedgerEntry
 
+    @Serializable
     data class Settlement(
         override val eventId: String,
         override val orderId: String,
@@ -275,23 +302,45 @@ sealed interface LedgerEntry {
     ) : LedgerEntry
 }
 
+@Serializable
 data class LedgerSnapshot(
     val accountId: String,
     val initialCashJpy: BigDecimal,
+    val accountConfiguration: LedgerAccountConfiguration,
     val cashBalanceJpy: BigDecimal,
     val lots: List<VirtualLot>,
     val orders: List<AcceptedOrder>,
     val entries: List<LedgerEntry>,
     val halted: Boolean,
+    val lastEventCursor: LedgerEventCursor? = null,
+    val lastEventAt: Instant? = null,
+    val latestVirtualTime: Instant? = null,
+    val nextAcceptanceOrdinal: Long = 1,
+    val nextExecutionGeneration: Long = 1,
+    val seenSessionIds: Set<String> = emptySet(),
+    val processedEventFingerprints: Map<String, String> = emptyMap(),
+    val processedMarketEvents: Map<String, MarketDataEvent> = emptyMap(),
+    val commandFingerprints: Map<String, String> = emptyMap(),
+    val commandResults: Map<String, LedgerResult> = emptyMap(),
+    val inputJournal: List<LedgerInputRecord> = emptyList(),
+    val commitRevision: Long = 0,
 )
 
+@Serializable
 sealed interface LedgerResult {
+    @Serializable
     data class Accepted(val order: AcceptedOrder, val idempotentReplay: Boolean = false) : LedgerResult
+    @Serializable
     data class Filled(val orderId: String, val fillId: String, val quoteEventId: String) : LedgerResult
+    @Serializable
     data class Rejected(val reason: String, val orderId: String? = null) : LedgerResult
+    @Serializable
     data class Ignored(val reason: String) : LedgerResult
+    @Serializable
     data class IntegrityFailure(val reason: String) : LedgerResult
+    @Serializable
     data class Cancelled(val orderId: String, val idempotentReplay: Boolean = false) : LedgerResult
+    @Serializable
     data class Expired(val orderIds: List<String>, val idempotentReplay: Boolean = false) : LedgerResult
 }
 
@@ -324,6 +373,7 @@ sealed interface AccountValuation {
     ) : AccountValuation
 }
 
+@Serializable
 data class LedgerAuditResult(
     val valid: Boolean,
     val errors: List<String>,
@@ -331,4 +381,11 @@ data class LedgerAuditResult(
     val reconstructedLots: List<VirtualLot>,
     val reconstructedOrders: List<AcceptedOrder>,
     val realizedProfitLossJpy: BigDecimal,
+)
+
+data class LedgerReplayResult(
+    val valid: Boolean,
+    val errors: List<String>,
+    val rebuiltSnapshot: LedgerSnapshot?,
+    val audit: LedgerAuditResult?,
 )
