@@ -118,6 +118,35 @@ class FormalEvidenceTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "skip set differs"):
                 evidence.summarize_xml([xml])
 
+    def test_connected_xml_rejects_missing_required_test(self):
+        with tempfile.TemporaryDirectory() as directory:
+            xml = Path(directory) / "tests.xml"
+            skipped = "".join(f'<testcase name="{name}"><skipped/></testcase>' for name in sorted(evidence.HOST_ONLY_METHODS))
+            required = sorted(evidence.REQUIRED_CONNECTED_METHODS)
+            executed = "".join(f'<testcase name="{name}"/>' for name in required[:-1])
+            total = len(required) - 1 + len(evidence.HOST_ONLY_METHODS)
+            xml.write_text(
+                f'<testsuite tests="{total}" failures="0" errors="0" skipped="{len(evidence.HOST_ONLY_METHODS)}">{executed}{skipped}</testsuite>',
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "method set mismatch"):
+                evidence.summarize_xml([xml])
+
+    def test_connected_xml_rejects_duplicate_required_test(self):
+        with tempfile.TemporaryDirectory() as directory:
+            xml = Path(directory) / "tests.xml"
+            skipped = "".join(f'<testcase name="{name}"><skipped/></testcase>' for name in sorted(evidence.HOST_ONLY_METHODS))
+            required = sorted(evidence.REQUIRED_CONNECTED_METHODS)
+            executed = "".join(f'<testcase name="{name}"/>' for name in required)
+            duplicate = f'<testcase name="{required[0]}"/>'
+            total = len(required) + len(evidence.HOST_ONLY_METHODS) + 1
+            xml.write_text(
+                f'<testsuite tests="{total}" failures="0" errors="0" skipped="{len(evidence.HOST_ONLY_METHODS)}">{executed}{duplicate}{skipped}</testsuite>',
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "method set mismatch"):
+                evidence.summarize_xml([xml])
+
 
 if __name__ == "__main__":
     unittest.main()

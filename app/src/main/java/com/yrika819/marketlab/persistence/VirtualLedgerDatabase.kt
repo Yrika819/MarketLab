@@ -16,6 +16,7 @@ import com.yrika819.marketlab.core.virtualledger.LedgerCommitOutcome
 import com.yrika819.marketlab.core.virtualledger.LedgerSnapshot
 import com.yrika819.marketlab.core.virtualledger.LedgerSnapshotCodec
 import com.yrika819.marketlab.core.virtualledger.LedgerSnapshotCommitter
+import com.yrika819.marketlab.core.virtualledger.LedgerSnapshotPolicyValidator
 import com.yrika819.marketlab.core.virtualledger.LedgerInputRecord
 import com.yrika819.marketlab.core.virtualledger.LedgerInputPayload
 import com.yrika819.marketlab.core.virtualledger.LedgerInputResult
@@ -155,6 +156,9 @@ class RoomLedgerSnapshotCommitter private constructor(
     private val inputJson = Json { encodeDefaults = true; explicitNulls = true; classDiscriminator = "recordType" }
 
     override fun commit(expectedRevision: Long?, snapshot: LedgerSnapshot): LedgerCommitOutcome {
+        LedgerSnapshotPolicyValidator.validate(snapshot)?.let { reason ->
+            return LedgerCommitOutcome.NotCommitted(reason)
+        }
         if (snapshot.accountId.isBlank()) return LedgerCommitOutcome.NotCommitted("account ID is blank")
         val nextRevision = try {
             Math.addExact(expectedRevision ?: 0L, 1L)
