@@ -4,6 +4,9 @@ import com.yrika819.marketlab.core.marketdata.*
 import java.math.BigDecimal
 import java.math.RoundingMode
 import java.time.Instant
+import java.util.Collections
+import java.util.LinkedHashMap
+import java.util.LinkedHashSet
 
 private fun accountCreatedInputId(accountId: String) = "account-created:${accountId.length}#$accountId"
 
@@ -12,6 +15,71 @@ private fun OrderStatus.isPendingForRecovery() = this in setOf(
     OrderStatus.WORKING,
     OrderStatus.TRIGGERED,
 )
+
+private fun LedgerResult.immutableSnapshotValue(): LedgerResult = when (this) {
+    is LedgerResult.Expired -> copy(orderIds = Collections.unmodifiableList(ArrayList(orderIds)))
+    else -> this
+}
+
+private fun LedgerInputResult.immutableSnapshotValue(): LedgerInputResult = when (this) {
+    is LedgerInputResult.MarketEventApplied -> copy(filledOrderIds = Collections.unmodifiableList(ArrayList(filledOrderIds)))
+    is LedgerInputResult.CommandCommitted -> copy(result = result.immutableSnapshotValue())
+    else -> this
+}
+
+private fun LedgerInputRecord.immutableSnapshotValue(): LedgerInputRecord = copy(result = result.immutableSnapshotValue())
+
+/** Private, one-shot identity scope around the synchronous canonical committer invocation. */
+private object CanonicalLedgerCommitSnapshotRegistry {
+    private class CommitScope(val snapshot: LedgerSnapshot) {
+        var consumed: Boolean = false
+    }
+
+    private val activeScope = ThreadLocal<CommitScope?>()
+
+    fun <T> withinCommit(snapshot: LedgerSnapshot, block: () -> T): T {
+        check(activeScope.get() == null) { "nested canonical snapshot commit is not supported" }
+        activeScope.set(CommitScope(snapshot))
+        return try {
+            block()
+        } finally {
+            activeScope.remove()
+        }
+    }
+
+    fun consume(snapshot: LedgerSnapshot): Boolean {
+        val scope = activeScope.get() ?: return false
+        if (scope.snapshot !== snapshot || scope.consumed) return false
+        scope.consumed = true
+        return true
+    }
+}
+
+/** Read-only persistence gate. It can inspect authorization but cannot issue it. */
+object LedgerSnapshotPolicyValidator {
+    internal fun validateInput(input: LedgerInputRecord): String? {
+        val marketEvent = when (val payload = input.payload) {
+            is LedgerInputPayload.SyntheticMarketEvent -> payload.event
+            is LedgerInputPayload.IntegrityFailure -> (payload.causeInput as? LedgerInputPayload.SyntheticMarketEvent)?.event
+            else -> null
+        }
+        if (marketEvent != null && !LedgerMarketDataPolicy.evaluate(marketEvent, DataUse.PERSIST).permitted) {
+            return "market input is not permitted for ledger persistence"
+        }
+        return null
+    }
+
+    fun validate(snapshot: LedgerSnapshot): String? {
+        if (!CanonicalLedgerCommitSnapshotRegistry.consume(snapshot)) {
+            return "snapshot is not an unused exact instance from the canonical VirtualLedger commit path"
+        }
+        if (snapshot.inputJournal.isEmpty()) return "snapshot has no unified input journal"
+        for (input in snapshot.inputJournal) {
+            validateInput(input)?.let { return it }
+        }
+        return null
+    }
+}
 
 /**
  * Deterministic in-memory paper ledger. Market events and order acceptance share this object's
@@ -90,9 +158,11 @@ class VirtualLedger(
         )
         state = State(initialCash, inputJournal = listOf(createdRecord))
         snapshotCommitter?.let { committer ->
-            val initial = snapshotOf(state.copy(commitRevision = 1))
+            val initial = snapshotForCommit(state.copy(commitRevision = 1))
             val outcome = try {
-                committer.commit(expectedRevision = null, snapshot = initial)
+                CanonicalLedgerCommitSnapshotRegistry.withinCommit(initial) {
+                    committer.commit(expectedRevision = null, snapshot = initial)
+                }
             } catch (failure: Exception) {
                 LedgerCommitOutcome.OutcomeUnknown(failure.message ?: failure::class.java.simpleName)
             }
@@ -125,10 +195,23 @@ class VirtualLedger(
         val identity = eventIdentity(event) ?: return MarketEventResult.Rejected("event has no supported identity")
         val (source, pair, sessionId, ordinal) = identity
         if (source !is QuoteSource.Synthetic) return MarketEventResult.Ignored("only synthetic market data is accepted")
+        val persistenceDecision = LedgerMarketDataPolicy.evaluate(event, DataUse.PERSIST)
+        if (!persistenceDecision.permitted) return MarketEventResult.Rejected("market event is not permitted for ledger persistence")
         if (pair != instrument.pair) return MarketEventResult.Ignored("event pair does not match the instrument")
         if (sessionId.isBlank() || ordinal < 0) return MarketEventResult.Rejected("invalid event session or ordinal")
 
         val oldFeed = state.feed
+        val candidateQuote = (event as? MarketDataEvent.QuoteReceived)?.quote
+        val mayReachExecution = candidateQuote != null && candidateQuote.marketStatus == MarketStatus.OPEN &&
+            oldFeed.connection == ConnectionState.CONNECTED && !oldFeed.gapActive &&
+            state.orders.values.any { it.status.isPending() && isAfterAcceptance(it, candidateQuote) }
+        if (mayReachExecution && !LedgerMarketDataPolicy.evaluate(candidateQuote!!, DataUse.EXECUTION).permitted) {
+            return MarketEventResult.Rejected("quote is not permitted for virtual execution")
+        }
+        if (mayReachExecution && state.orders.values.any {
+                it.status.isPending() && it.order.action == OrderAction.CLOSE && isAfterAcceptance(it, candidateQuote!!)
+            } && !LedgerMarketDataPolicy.evaluate(candidateQuote!!, DataUse.PROFIT_LOSS).permitted
+        ) return MarketEventResult.Rejected("quote is not permitted for virtual profit/loss calculation")
         val sourceEventId = syntheticEventId(source, pair, sessionId, ordinal)
         val fingerprint = eventFingerprint(event)
         val priorFingerprint = state.marketEventFingerprints[sourceEventId]
@@ -322,10 +405,16 @@ class VirtualLedger(
                     .sortedBy { it.acceptanceOrdinal }
                     .filter { isAfterAcceptance(it, quote) }
                 for (accepted in eligibleOrders) {
+                    if (!LedgerMarketDataPolicy.evaluate(quote, DataUse.EXECUTION).permitted) {
+                        return MarketEventResult.Rejected("quote is not permitted for virtual execution")
+                    }
                     var current = nextOrders[accepted.order.orderId] ?: accepted
                     val order = current.order
                     val price = executionPrice(order.action, order.side, quote)
                     if (!triggerSatisfied(order, price)) continue
+                    if (order.action == OrderAction.CLOSE &&
+                        !LedgerMarketDataPolicy.evaluate(quote, DataUse.PROFIT_LOSS).permitted
+                    ) return MarketEventResult.Rejected("quote is not permitted for virtual profit/loss calculation")
                     if (order.kind == VirtualOrderKind.STOP) {
                         val trigger = LedgerEntry.OrderTriggered(
                             eventId = "order:trigger:${stable(order.orderId)}:${stable(quoteIdentity(quote).eventId)}",
@@ -512,6 +601,9 @@ class VirtualLedger(
         val quote = feed.latestQuote ?: return LedgerResult.Rejected("no current quote", order.orderId)
         if (quote.source != source || quote.pair != order.pair || quote.sessionId != sessionId || quote.marketStatus != MarketStatus.OPEN) {
             return LedgerResult.Rejected("current quote identity does not match order context", order.orderId)
+        }
+        if (!LedgerMarketDataPolicy.evaluate(quote, DataUse.PERSIST).permitted) {
+            return LedgerResult.Rejected("current quote is not permitted for ledger persistence", order.orderId)
         }
         if (order.action == OrderAction.CLOSE) {
             val openQuantity = state.lots.filter { it.pair == order.pair && it.side == order.side }
@@ -703,23 +795,28 @@ class VirtualLedger(
         initialCashJpy = initialCash,
         accountConfiguration = accountConfiguration,
         cashBalanceJpy = candidate.cash,
-        lots = candidate.lots.toList(),
-        orders = candidate.orders.values.toList(),
-        entries = candidate.entries.toList(),
+        lots = Collections.unmodifiableList(ArrayList(candidate.lots)),
+        orders = Collections.unmodifiableList(ArrayList(candidate.orders.values)),
+        entries = Collections.unmodifiableList(ArrayList(candidate.entries)),
         halted = candidate.halted,
         lastEventCursor = currentCursor(candidate.feed),
         lastEventAt = candidate.feed.lastEventAt,
         latestVirtualTime = candidate.latestVirtualTime,
         nextAcceptanceOrdinal = candidate.nextAcceptanceOrdinal,
         nextExecutionGeneration = candidate.nextExecutionGeneration,
-        seenSessionIds = candidate.seenSessionIds,
-        processedEventFingerprints = candidate.marketEventFingerprints,
-        processedMarketEvents = candidate.processedMarketEvents,
-        commandFingerprints = candidate.commandFingerprints,
-        commandResults = candidate.commandResults,
-        inputJournal = candidate.inputJournal,
+        seenSessionIds = Collections.unmodifiableSet(LinkedHashSet(candidate.seenSessionIds)),
+        processedEventFingerprints = Collections.unmodifiableMap(LinkedHashMap(candidate.marketEventFingerprints)),
+        processedMarketEvents = Collections.unmodifiableMap(LinkedHashMap(candidate.processedMarketEvents)),
+        commandFingerprints = Collections.unmodifiableMap(LinkedHashMap(candidate.commandFingerprints)),
+        commandResults = Collections.unmodifiableMap(
+            LinkedHashMap(candidate.commandResults.mapValues { (_, result) -> result.immutableSnapshotValue() }),
+        ),
+        inputJournal = Collections.unmodifiableList(ArrayList(candidate.inputJournal.map { it.immutableSnapshotValue() })),
         commitRevision = candidate.commitRevision,
     )
+
+    /** The only snapshot authorization route; called only immediately before committer invocation. */
+    private fun snapshotForCommit(candidate: State): LedgerSnapshot = snapshotOf(candidate)
 
     /** A command must echo this complete cursor; ordinals alone are unsafe across reconnects. */
     @Synchronized
@@ -734,6 +831,11 @@ class VirtualLedger(
     }
 
     private fun commitState(candidate: State, input: LedgerInputRecord): Boolean {
+        val policyError = LedgerSnapshotPolicyValidator.validateInput(input)
+        if (policyError != null) {
+            lastPersistenceFailure = LedgerCommitOutcome.NotCommitted(policyError)
+            return false
+        }
         val expectedRevision = state.commitRevision
         val nextRevision = try {
             Math.addExact(expectedRevision, 1L)
@@ -754,7 +856,12 @@ class VirtualLedger(
             return true
         }
         val outcome = try {
-            snapshotCommitter?.commit(expectedRevision, snapshotOf(withInput.copy(commitRevision = nextRevision)))
+            val snapshot = snapshotForCommit(withInput.copy(commitRevision = nextRevision))
+            snapshotCommitter?.let { committer ->
+                CanonicalLedgerCommitSnapshotRegistry.withinCommit(snapshot) {
+                    committer.commit(expectedRevision, snapshot)
+                }
+            }
                 ?: LedgerCommitOutcome.OutcomeUnknown("snapshot committer disappeared")
         } catch (failure: Exception) {
             LedgerCommitOutcome.OutcomeUnknown(failure.message ?: failure::class.java.simpleName)
@@ -1118,6 +1225,9 @@ class VirtualLedger(
             return AccountValuation.Unavailable(initialCash, state.cash, realized, "market quote is unavailable (${readiness.availability})")
         }
         val quote = feed.latestQuote ?: return AccountValuation.Unavailable(initialCash, state.cash, realized, "no current quote")
+        if (!LedgerMarketDataPolicy.evaluate(quote, DataUse.PROFIT_LOSS).permitted) {
+            return AccountValuation.Unavailable(initialCash, state.cash, realized, "current quote is not permitted for profit/loss calculation")
+        }
         val unrealized = state.lots.fold(BigDecimal.ZERO) { sum, lot ->
             val mark = if (lot.side == PositionSide.LONG) quote.bid else quote.ask
             sum.add(unrealizedForLot(lot, mark))
@@ -1137,6 +1247,9 @@ class VirtualLedger(
             return UnrealizedValuation.Unavailable("market quote is unavailable (${readiness.availability})")
         }
         val quote = feed.latestQuote ?: return UnrealizedValuation.Unavailable("no current quote")
+        if (!LedgerMarketDataPolicy.evaluate(quote, DataUse.PROFIT_LOSS).permitted) {
+            return UnrealizedValuation.Unavailable("current quote is not permitted for profit/loss calculation")
+        }
         val amount = state.lots.fold(BigDecimal.ZERO) { sum, lot ->
             val sidePrice = if (lot.side == PositionSide.LONG) quote.bid else quote.ask
             sum.add(unrealizedForLot(lot, sidePrice))

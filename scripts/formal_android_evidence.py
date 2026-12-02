@@ -25,6 +25,7 @@ REQUIRED_CONNECTED_METHODS = {
     "missingUnifiedInputRowIsClassifiedAsCorruptAndCannotBeOverwritten",
     "syntheticInputAndExactJpyCheckpointSurviveDatabaseCloseAndReopen",
     "revisionCasRejectsStaleWriterAcrossRoomInstancesAndSeparatesMissingFromCorrupt",
+    "roomCommitterRejectsUnmanagedSnapshotBeforeAnyDatabaseWrite",
     "operationSpecificSqliteCommitBoundariesAreAtomicAndIdempotent",
     "recoveryCancellationResumesAfterEverySqliteCommitBoundary",
     "isolatedMaxPageCountProducesSqliteFullForAccountCreationAndUpdate",
@@ -149,7 +150,7 @@ def summarize_xml(paths: list[Path]) -> dict:
         raise ValueError(f"connected instrumentation failed: {totals}")
     if totals["tests"] == totals["skipped"]:
         raise ValueError("connected instrumentation executed no test cases")
-    if set(executed) != REQUIRED_CONNECTED_METHODS:
+    if len(executed) != len(set(executed)) or set(executed) != REQUIRED_CONNECTED_METHODS:
         raise ValueError(
             "connected instrumentation method set mismatch: "
             f"expected={sorted(REQUIRED_CONNECTED_METHODS)} actual={sorted(set(executed))}"

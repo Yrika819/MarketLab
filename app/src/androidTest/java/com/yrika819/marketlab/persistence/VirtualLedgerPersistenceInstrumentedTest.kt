@@ -863,6 +863,69 @@ class VirtualLedgerPersistenceInstrumentedTest {
     }
 
     @Test
+    fun roomCommitterRejectsUnmanagedSnapshotBeforeAnyDatabaseWrite() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val name = "ledger-policy-gate-${System.nanoTime()}.db"
+        val database = Room.databaseBuilder(context, VirtualLedgerDatabase::class.java, name)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            val store = RoomLedgerSnapshotCommitter(database)
+            var rejectedCopies = 0
+            val guardedStore = object : LedgerSnapshotCommitter {
+                override fun commit(expectedRevision: Long?, snapshot: LedgerSnapshot): LedgerCommitOutcome {
+                    if (expectedRevision != null) {
+                        val checkpointBefore = database.ledgerDao().checkpoint(snapshot.accountId)
+                        val inputsBefore = database.ledgerDao().inputs(snapshot.accountId)
+                        val journalsBefore = database.ledgerDao().journal(snapshot.accountId)
+                        val copied = snapshot.copy()
+                        val rejected = store.commit(expectedRevision, copied)
+                        assertTrue("copied snapshot must be rejected before Room writes: $rejected", rejected is LedgerCommitOutcome.NotCommitted)
+                        assertEquals(checkpointBefore, database.ledgerDao().checkpoint(snapshot.accountId))
+                        assertEquals(inputsBefore, database.ledgerDao().inputs(snapshot.accountId))
+                        assertEquals(journalsBefore, database.ledgerDao().journal(snapshot.accountId))
+                        rejectedCopies++
+                    }
+                    return store.commit(expectedRevision, snapshot)
+                }
+            }
+            val pair = CurrencyPair.of("EUR", "JPY")
+            val ledger = VirtualLedger(
+                accountId = "policy-gate-account",
+                instrument = VirtualInstrument(pair, BigDecimal("0.001")),
+                initialCashJpy = BigDecimal("50000"),
+                snapshotCommitter = guardedStore,
+            )
+            val now = Instant.parse("2026-08-01T00:00:00Z")
+            val result = ledger.onMarketEvent(
+                MarketDataEvent.ConnectionChanged(
+                    state = ConnectionState.CONNECTING,
+                    source = QuoteSource.Synthetic("normal", 7L),
+                    pair = pair,
+                    sessionId = "policy-gate-session",
+                    eventOrdinal = 0,
+                    at = now,
+                    elapsedNanos = 10,
+                ),
+                now,
+                10,
+                now,
+            )
+            assertTrue("the unmodified managed snapshot should commit: $result", result is MarketEventResult.Applied)
+            assertEquals(1, rejectedCopies)
+            val persisted = requireNotNull(store.load("policy-gate-account"))
+            assertEquals(2L, persisted.commitRevision)
+            assertEquals(2L, persisted.inputJournal.last().sequence)
+            assertEquals(ledger.snapshot().cashBalanceJpy, persisted.cashBalanceJpy)
+            assertTrue(VirtualLedger.replay(persisted).valid)
+            assertTrue(store.restoreLedger("policy-gate-account")!!.audit().valid)
+        } finally {
+            database.close()
+            context.deleteDatabase(name)
+        }
+    }
+
+    @Test
     fun revisionCasRejectsStaleWriterAcrossRoomInstancesAndSeparatesMissingFromCorrupt() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val name = "ledger-cas-${System.nanoTime()}.db"
@@ -880,27 +943,75 @@ class VirtualLedgerPersistenceInstrumentedTest {
             )
             val revisionOne = ledger.snapshot()
             assertEquals(1L, revisionOne.commitRevision)
+            val competingLedger = requireNotNull(storeB.restoreLedger("cas-account"))
             val now = Instant.parse("2026-03-01T00:00:00Z")
-            ledger.onMarketEvent(
+            val competingRevisionBeforeCommit = competingLedger.snapshot().commitRevision
+            val competingCommit = competingLedger.onMarketEvent(
                 MarketDataEvent.ConnectionChanged(
                     state = ConnectionState.CONNECTING,
-                    source = QuoteSource.Synthetic("cas-account", 1L),
+                    source = QuoteSource.Synthetic("cas-competing-writer", 2L),
                     pair = CurrencyPair.of("USD", "JPY"),
-                    sessionId = "cas-session",
+                    sessionId = "cas-competing-session",
                     eventOrdinal = 0,
                     at = now,
-                    elapsedNanos = 10,
+                    elapsedNanos = 20,
                 ),
+                now,
+                20,
+                now,
+            )
+            assertTrue("the second canonical ledger must commit normally: $competingCommit", competingCommit is MarketEventResult.Applied)
+            assertEquals(competingRevisionBeforeCommit + 1L, competingLedger.snapshot().commitRevision)
+            val durableBeforeConflict = requireNotNull(storeA.load("cas-account"))
+            val checkpointBeforeConflict = requireNotNull(dbA.ledgerDao().checkpoint("cas-account"))
+            val inputsBeforeConflict = dbA.ledgerDao().inputs("cas-account")
+            val journalBeforeConflict = dbA.ledgerDao().journal("cas-account")
+            assertEquals(durableBeforeConflict.commitRevision, checkpointBeforeConflict.revision)
+            assertTrue("the restored writer must advance the shared revision", checkpointBeforeConflict.revision > revisionOne.commitRevision)
+            assertEquals(checkpointBeforeConflict.revision, competingLedger.snapshot().commitRevision)
+
+            val normalEvent = MarketDataEvent.ConnectionChanged(
+                state = ConnectionState.CONNECTING,
+                source = QuoteSource.Synthetic("cas-account", 1L),
+                pair = CurrencyPair.of("USD", "JPY"),
+                sessionId = "cas-session",
+                eventOrdinal = 0,
+                at = now,
+                elapsedNanos = 10,
+            )
+            val staleLedgerBefore = ledger.snapshot()
+            val rejected = ledger.onMarketEvent(
+                normalEvent,
                 now,
                 10,
                 now,
             )
-            val revisionTwo = ledger.snapshot()
-            assertEquals(2L, revisionTwo.commitRevision)
-            assertTrue(storeB.commit(1, revisionTwo) is LedgerCommitOutcome.Conflict)
-            assertTrue(storeB.commit(null, revisionOne) is LedgerCommitOutcome.Conflict)
-            assertEquals(revisionTwo, storeB.load("cas-account"))
-            assertThrows(LedgerAccountCreationException::class.java) {
+            assertTrue("the stale canonical writer must stop safely: $rejected", rejected is MarketEventResult.IntegrityFailure)
+            val conflict = ledger.persistenceCommitFailure() as? LedgerCommitOutcome.Conflict
+                ?: throw AssertionError("normal ledger operation must reach revision CAS and report Conflict")
+            assertEquals(staleLedgerBefore.commitRevision, conflict.expectedRevision)
+            assertEquals(checkpointBeforeConflict.revision, conflict.actualRevision)
+            assertTrue(requireNotNull(conflict.actualRevision) > requireNotNull(conflict.expectedRevision))
+
+            val staleLedgerAfter = ledger.snapshot()
+            assertTrue(staleLedgerAfter.halted)
+            assertEquals(staleLedgerBefore.commitRevision, staleLedgerAfter.commitRevision)
+            assertEquals(staleLedgerBefore.cashBalanceJpy, staleLedgerAfter.cashBalanceJpy)
+            assertEquals(staleLedgerBefore.lots, staleLedgerAfter.lots)
+            assertEquals(staleLedgerBefore.orders, staleLedgerAfter.orders)
+            assertEquals(staleLedgerBefore.entries, staleLedgerAfter.entries)
+            assertEquals(staleLedgerBefore.inputJournal, staleLedgerAfter.inputJournal)
+
+            assertEquals(checkpointBeforeConflict, dbA.ledgerDao().checkpoint("cas-account"))
+            assertEquals(inputsBeforeConflict, dbA.ledgerDao().inputs("cas-account"))
+            assertEquals(journalBeforeConflict, dbA.ledgerDao().journal("cas-account"))
+            assertEquals(durableBeforeConflict, storeB.load("cas-account"))
+            val replay = VirtualLedger.replay(durableBeforeConflict)
+            assertTrue(replay.errors.toString(), replay.valid)
+            assertTrue(replay.audit?.errors.toString(), replay.audit?.valid == true)
+            assertTrue(competingLedger.audit().valid)
+
+            val duplicateCreate = assertThrows(LedgerAccountCreationException::class.java) {
                 VirtualLedger(
                     "cas-account",
                     VirtualInstrument(CurrencyPair.of("USD", "JPY"), BigDecimal("0.001")),
@@ -908,6 +1019,13 @@ class VirtualLedgerPersistenceInstrumentedTest {
                     snapshotCommitter = storeB,
                 )
             }
+            val createConflict = duplicateCreate.outcome as? LedgerCommitOutcome.Conflict
+                ?: throw AssertionError("canonical create-only attempt must report Conflict")
+            assertNull(createConflict.expectedRevision)
+            assertEquals(checkpointBeforeConflict.revision, createConflict.actualRevision)
+            assertEquals(checkpointBeforeConflict, dbB.ledgerDao().checkpoint("cas-account"))
+            assertEquals(inputsBeforeConflict, dbB.ledgerDao().inputs("cas-account"))
+            assertEquals(journalBeforeConflict, dbB.ledgerDao().journal("cas-account"))
 
             dbB.openHelper.writableDatabase.execSQL(
                 "UPDATE ledger_checkpoint SET snapshotJson = 'not-json' WHERE accountId = 'cas-account'",
